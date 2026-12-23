@@ -70,8 +70,8 @@
 |---|---|
 | 端坐 | 端坐待机 |
 | 忙一会儿 | 低头敲键盘（中段稳定帧循环） |
-| 打盹 | 趴着睡觉（中段稳定帧循环） |
-| 趴下休息 | 趴着休息（中段稳定帧循环） |
+| 打盹 | 趴着睡觉（固定一帧静止，眼睛不抽搐） |
+| 趴下休息 | 趴着休息（固定一帧静止，眼睛不抽搐） |
 | 关闭（正常随机） | 退出安静模式，恢复 8～20 秒随机 |
 
 - 安静模式只在本次运行有效：选「关闭（正常随机）」，或者退出程序重新打开，都会恢复普通随机模式。
@@ -183,5 +183,5 @@ python -m unittest discover -s D:\xiaobo\xiaobo-pet\tests -p "test_*.py"
 - 抠像流程（`tools/build_assets.py` 的 `extract_frame`）：最暗通道抠白底 → 底部 22% 区域先用半径 2.0 高斯模糊再求亮度梯度，按「低梯度 + 低暖度（R−B 小，区别于带暖调的白毛）+ 非深阴影（最暗通道 0.62 以上）」候选从边界漫水填充，去掉白地面与浅/中投影；深阴影保留下来当自然投影，避免把阴影里的白爪填穿 → 贴地浅色中性边并入接触阴影 → 白底去污染 → 预乘后缩到 236。
 - 切换一致性：`XiaoboApp.trigger` / `trigger_random` / `tick` 先 `cache.get()` 加载帧包，再更新 `Controller` 状态（`Controller.trigger_random` 支持传入预选动作，避免重复抽取随机数），最后 `_paint` 一次提交整窗位图。
 - 挂机动作池：`xiaobo/actions.py` 的 `AMBIENT_KEYS`（11 个，按编号升序）；`ActionCatalog.random_pool` 只返回这些动作，`manual_only_pool` 返回其余 12 个手动专属动作；`Controller.IDLE_MIN_MS = 8000`、`IDLE_MAX_MS = 20000`。
-- 安静模式：状态保存在 `Controller.quiet_mode` / `quiet_key` / `quiet_looping`（不写入 `config.json`，重启为关闭）；可选持续动作与循环帧范围在 `xiaobo/actions.py` 的 `QUIET_ACTIONS` / `QUIET_LOOP_RANGES`（端坐 0..95、忙一会儿 45..53、打盹 51..65、趴下休息 51..62，闭区间）。`FramePack.frame_index(elapsed, loop=True, start, end)` 只循环该段；`XiaoboApp.set_quiet_action` 先加载帧包再调用 `Controller.set_quiet`，`tick()` 用 `Controller.is_looping` 决定循环还是播完；手动动作在安静模式下只播一次，`Controller.finish_action` 回到持续动作。`Controller.due_random` 在安静模式下返回 `None`。
+- 安静模式：状态保存在 `Controller.quiet_mode` / `quiet_key` / `quiet_looping`（不写入 `config.json`，重启为关闭）；可选持续动作与循环帧范围在 `xiaobo/actions.py` 的 `QUIET_ACTIONS` / `QUIET_LOOP_RANGES`（端坐 0..95、忙一会儿 45..53、打盹 55..55、趴下休息 55..55，闭区间；后两个为单帧静止，避免短循环放大眼周细微抖动）。`FramePack.frame_index(elapsed, loop=True, start, end)` 只循环该段；`XiaoboApp.set_quiet_action` 先加载帧包再调用 `Controller.set_quiet`，`tick()` 用 `Controller.is_looping` 决定循环还是播完；手动动作在安静模式下只播一次，`Controller.finish_action` 回到持续动作。`Controller.due_random` 在安静模式下返回 `None`。
 - 开机自启（`xiaobo/autostart.py`）：Windows PowerShell 5.1 的 `-Command` 按系统 ANSI 代码页解析，中文路径会变 `????`；同时 `WScript.Shell.Save()` 在非中文代码页下无法保存中文文件名。因此脚本改用 `-EncodedCommand`（UTF-16LE Base64）传入，并先创建 ASCII 临时名快捷方式，再用 Python 改名为「小波桌宠.lnk」。

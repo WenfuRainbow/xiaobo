@@ -341,6 +341,13 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(ctrl.is_looping)
         self.assertEqual(ctrl.quiet_loop_range, actions_module.QUIET_LOOP_RANGES["working"])
         self.assertIsNone(ctrl.due_random(ctrl.next_random_at + 500000))
+        # 打盹 / 趴下休息固定单帧静止，循环任意时刻都停在同一帧，不会眼睛抽搐
+        for key in ("sleep-wake", "loaf-rest"):
+            start, end = actions_module.QUIET_LOOP_RANGES[key]
+            self.assertEqual(start, end)
+            pack = frames_module.load_pack(ASSETS / "frames" / (key + ".xbf"), key)
+            for elapsed in (0, 1, 41, 42, 500, 4000):
+                self.assertEqual(pack.frame_index(elapsed, loop=True, start=start, end=end), start)
         # 安静模式下仍可手动播放一次，播完回到持续动作（不是端坐）且不会自动随机
         self.assertEqual(ctrl.trigger("sniff-camera", 300).key, "sniff-camera")
         self.assertFalse(ctrl.is_looping)

@@ -58,11 +58,13 @@ IDLE_KEY = "idle"
 # 安静模式可维持的持续动作：(key, 菜单标签, 循环帧范围)。
 # 帧范围为闭区间 [start, end]，取动作中段姿态最稳定的片段做循环，
 # 避开每个视频开头的预备和结尾的收势，让安静模式下一直保持同一个状态。
+# 打盹 / 趴下休息用单帧静止：闭眼或眯眼时眼周细微抖动在短循环里会被放大成
+# 「眼睛一直抽搐」，固定一帧可以彻底避免；忙一会儿保留敲键盘的循环。
 QUIET_ACTIONS: tuple[tuple[str, str, tuple[int, int]], ...] = (
     ("idle", "端坐", (0, 95)),
     ("working", "忙一会儿", (45, 53)),
-    ("sleep-wake", "打盹", (51, 65)),
-    ("loaf-rest", "趴下休息", (51, 62)),
+    ("sleep-wake", "打盹", (55, 55)),
+    ("loaf-rest", "趴下休息", (55, 55)),
 )
 QUIET_LOOP_RANGES: dict[str, tuple[int, int]] = {
     key: loop_range for key, _label, loop_range in QUIET_ACTIONS
