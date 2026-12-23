@@ -181,7 +181,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\xiaobo\xiaobo-pet\tools\b
 
 - **资源体积**：24 个帧包合计约 150 MB。帧间高度相似，可以改成帧差压缩或换更省空间的编码，把体积降到几分之一。
 - **首次切换有轻微解压耗时**：某个动作第一次被触发时要解压约 0.08 秒的数据（实测 75～89 毫秒）。可在待机时后台预热下一个动作，或按帧分块解压，把这点等待也去掉。
-- **抠像仍是启发式**：脚爪已不再被填成透明洞；个别大形变帧（伸懒腰、追尾巴）脚下仍有极细的灰色投影边或碎点，在浅色桌面上不明显，在深色壁纸上可能看到；可换更强的分割模型离线生成蒙版。
+- **抠像仍是启发式**：已去掉合成接触阴影（猫身下的灰色“水渍”），脚爪不会被填成透明洞；个别大形变帧脚下可能有极细的灰色投影边，深色壁纸上轮廓处也可能看到一圈很细的浅色边；可换更强的分割模型离线生成蒙版。
 - **平台与显示**：只支持 Windows；未监听多显示器热插拔和缩放变化，移动屏幕后请在菜单点一次「回到右下角」。
 - **没有界面调节随机节奏**：不能自定义待机间隔或挂机动作池；需要完全停止自动随机时可在菜单「安静模式」里选一个持续动作。
 
@@ -193,7 +193,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\xiaobo\xiaobo-pet\tools\b
 - 定时：窗口 10 毫秒定时器调用 `XiaoboApp.tick`，仅在帧号或气泡变化时重绘。
 - 菜单命令号：`CMD_RANDOM=1000`、`CMD_ACTION_BASE=1100`（+动作下标 0..23）、`CMD_RESET=1200`、`CMD_TOPMOST=1201`、`CMD_AUTOSTART=1202`、`CMD_HIDE=1203`、`CMD_ABOUT=1204`、`CMD_EXIT=1205`、`CMD_TOGGLE=1206`、`CMD_QUIET_OFF=1207`、`CMD_QUIET_BASE=1210`（+持续动作下标 0..3）。
 - 单实例：命名互斥量 `Local\XiaoboPet.Singleton`；程序名与窗口标题为 `Xiaobo`。
-- 抠像流程（`tools/build_assets.py` 的 `extract_frame`）：最暗通道抠白底 → 底部 22% 区域先用半径 2.0 高斯模糊再求亮度梯度，按「低梯度 + 低暖度（R−B 小，区别于带暖调的白毛）+ 非深阴影（最暗通道 0.62 以上）」候选从边界漫水填充，去掉白地面与浅/中投影；深阴影保留下来当自然投影，避免把阴影里的白爪填穿 → 贴地浅色中性边并入接触阴影 → 白底去污染 → 预乘后缩到 236。
+- 抠像流程（`tools/build_assets.py` 的 `extract_frame`）：最暗通道抠白底 → 底部 22% 区域先用半径 2.0 高斯模糊再求亮度梯度，按「低梯度 + 低暖度（R−B 小，区别于带暖调的白毛）+ 非深阴影（最暗通道 0.62 以上）」候选从边界漫水填充，去掉白地面与浅/中投影；深阴影保留下来当自然投影，避免把阴影里的白爪填穿 → 贴地浅色中性边并入抠像遮罩 → 不再叠加合成的接触阴影（旧版会形成一滩灰黑色“水渍”）→ 白底去污染 → 预乘后缩到 236。
 - 切换一致性：`XiaoboApp.trigger` / `trigger_random` / `tick` 先 `cache.get()` 加载帧包，再更新 `Controller` 状态（`Controller.trigger_random` 支持传入预选动作，避免重复抽取随机数），最后 `_paint` 一次提交整窗位图。
 - 挂机动作池：`xiaobo/actions.py` 的 `AMBIENT_KEYS`（11 个，按编号升序）；`ActionCatalog.random_pool` 只返回这些动作，`manual_only_pool` 返回其余 12 个手动专属动作；`Controller.IDLE_MIN_MS = 8000`、`IDLE_MAX_MS = 20000`。
 - 安静模式：状态保存在 `Controller.quiet_mode` / `quiet_key` / `quiet_looping`（不写入 `config.json`，重启为关闭）；可选持续动作与循环帧范围在 `xiaobo/actions.py` 的 `QUIET_ACTIONS` / `QUIET_LOOP_RANGES`（端坐 0..95、忙一会儿 45..53、打盹 55..55、趴下休息 55..55，闭区间；后两个为单帧静止，避免短循环放大眼周细微抖动）。`FramePack.frame_index(elapsed, loop=True, start, end)` 只循环该段；`XiaoboApp.set_quiet_action` 先加载帧包再调用 `Controller.set_quiet`，`tick()` 用 `Controller.is_looping` 决定循环还是播完；手动动作在安静模式下只播一次，`Controller.finish_action` 回到持续动作。`Controller.due_random` 在安静模式下返回 `None`。

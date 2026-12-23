@@ -21,7 +21,8 @@
    + 非暗色（深阴影不算候选，避免把阴影里的白爪填穿）的候选，从底边/左右边界漫水填充出
    整片白地面与浅/中投影，把白底与投影一起去掉；
 3. 紧贴地面的一圈浅色中性边（猫与地面投影的过渡）也划入阴影，避免留下白色描边；
-4. 用猫的轮廓生成局部接触阴影（不再铺满整行，避免出现横贯窗口的灰条）；
+4. 不再额外叠加合成的接触阴影（旧版会在猫身下形成一滩灰黑色“水渍”）；只保留抠像后
+   未被地面填充吃掉的少量深色原投影；
 5. 对半透明边缘做去白底（un-premultiply），深色桌面上不带白边。
 """
 
@@ -185,22 +186,9 @@ def extract_frame(src_path: Path) -> Image.Image:
     fg = np.clip((c - (1.0 - key[..., None]) * 0.985) / alpha_safe, 0.0, 1.0)
     fg = np.where(key[..., None] > 0.985, c, fg)
 
-    # 5) 由剪影生成局部接触阴影：只在画面下方且贴近猫，不铺满整行
-    silhouette = Image.fromarray(np.clip(matte * 255, 0, 255).astype(np.uint8), mode="L")
-    blurred = silhouette.filter(ImageFilter.MaxFilter(11)).filter(ImageFilter.GaussianBlur(10))
-    soft = np.asarray(blurred, dtype=np.float32) / 255.0
-    shift = 8
-    shifted = np.zeros_like(soft)
-    shifted[shift:] = soft[:-shift]
-    rim_soft = np.asarray(
-        Image.fromarray((rim * 255).astype(np.uint8), mode="L").filter(ImageFilter.GaussianBlur(2.0)),
-        dtype=np.float32,
-    ) / 255.0
-    shadow = np.clip(shifted * zone * 0.5 + rim_soft * 0.7, 0.0, 1.0) * (1.0 - matte)
-
-    shadow_color = np.array([0.07, 0.06, 0.08], dtype=np.float32)
-    alpha = np.clip(matte + shadow, 0.0, 1.0)
-    premultiplied = fg * matte[..., None] + shadow_color * shadow[..., None]
+    # 5) 不再叠加合成接触阴影：旧版在猫身下铺的一圈深色阴影看起来像一滩水渍。
+    alpha = np.clip(matte, 0.0, 1.0)
+    premultiplied = fg * matte[..., None]
 
     # 6) 预乘后缩小到 236，边缘不带白边
     pre_small = np.stack([_resize_f(premultiplied[:, :, i]) for i in range(3)], axis=2)
