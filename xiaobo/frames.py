@@ -78,15 +78,34 @@ class FramePack:
         start = index * self._frame_bytes
         return memoryview(self._data)[start : start + self._frame_bytes]
 
-    def frame_index(self, elapsed_ms: int, loop: bool) -> int:
-        """按已播放毫秒数返回帧序号；loop=False 且播放完时返回 count。"""
+    def frame_index(
+        self,
+        elapsed_ms: int,
+        loop: bool,
+        start: int = 0,
+        end: Optional[int] = None,
+    ) -> int:
+        """按已播放毫秒数返回帧序号；loop=False 且播放完时返回 count。
+
+        ``loop=True`` 时可传 ``start`` / ``end``（闭区间）只循环其中一段帧，
+        用于安静模式下维持动作中段的稳定片段。
+        """
         if elapsed_ms < 0:
             elapsed_ms = 0
+        if end is None:
+            end = self.count - 1
+        if start < 0 or end < start or end >= self.count:
+            raise ValueError("循环帧范围无效：%s..%s（共 %d 帧）" % (start, end, self.count))
         if loop:
-            elapsed_ms %= self.total_ms
+            first_ms = self._ends[start - 1] if start > 0 else 0
+            last_ms = self._ends[end]
+            span_ms = last_ms - first_ms
+            t = first_ms + (elapsed_ms % span_ms)
+            idx = bisect.bisect_right(self._ends, t)
+            if idx < start:
+                return start
+            return idx if idx <= end else end
         idx = bisect.bisect_right(self._ends, elapsed_ms)
-        if loop:
-            return idx if idx < self.count else self.count - 1
         return idx
 
 

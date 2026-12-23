@@ -8,6 +8,7 @@ import random
 from pathlib import Path
 from typing import Optional
 
+from . import actions as actions_module
 from . import autostart
 from . import config as config_module
 from . import menu as menu_model
@@ -23,6 +24,8 @@ from .texts import (
     FLASH_AUTOSTART_OFF,
     FLASH_AUTOSTART_ON,
     FLASH_IDLE,
+    FLASH_QUIET_OFF,
+    FLASH_QUIET_ON,
     FLASH_RESET,
     FLASH_TOPMOST_OFF,
     FLASH_TOPMOST_ON,
@@ -102,6 +105,16 @@ class XiaoboApp:
 
     # ---- 时间与绘制 ----
 
+    @property
+    def quiet_mode(self) -> bool:
+        """安静模式：只存在本次运行，不写入配置；重启后恢复普通随机。"""
+        return self.controller.quiet_mode
+
+    @property
+    def quiet_key(self) -> str:
+        """安静模式当前维持的持续动作 key；未开启时为空字符串。"""
+        return self.controller.quiet_key if self.controller.quiet_mode else ""
+
     def now(self) -> int:
         return w32.now_ms()
 
@@ -128,12 +141,20 @@ class XiaoboApp:
         self.frame_started_at = now
         self.action_bubble = action.bubble
 
-    def _finish_action(self, now: int) -> None:
-        self.controller.finish_action(now)
-        self.pack = self.cache.get(self.catalog.idle.key)
+    def _enter_quiet_loop(self, action, now: int, pack=None) -> None:
+        """切到安静模式的持续动作循环：不显示常驻气泡，保持安静。"""
+        self.pack = pack if pack is not None else self.cache.get(action.key)
         self.frame_index = 0
         self.frame_started_at = now
         self.action_bubble = ""
+
+    def _finish_action(self, now: int) -> None:
+        self.controller.finish_action(now)
+        action = self.controller.current
+        self.pack = self.cache.get(action.key)
+        self.frame_index = 0
+        self.frame_started_at = now
+        self.action_bubble = "" if self.controller.is_looping else action.bubble
 
     # ---- 定时推进 ----
 
@@ -148,15 +169,21 @@ class XiaoboApp:
         if self.flash_text and now >= self.flash_until:
             self.flash_text = ""
             changed = True
-        if self.controller.is_idle and now >= self.controller.next_random_at:
+        if self.controller.is_idle and now >= self.controller.next_random_at and not self.quiet_mode:
             # 先加载帧包再切换状态，加载期间画面仍是端坐，不会出现状态与画面不一致
             action = self.controller.pick_random()
             pack = self.cache.get(action.key)
             action = self.controller.trigger_random(now, action=action)
             self._enter_action(action, now, pack=pack)
             changed = True
-        if self.controller.is_idle:
-            index = self.pack.frame_index(now - self.frame_started_at, loop=True)
+        if self.controller.is_looping:
+            if self.controller.quiet_mode:
+                start, end = self.controller.quiet_loop_range
+            else:
+                start, end = 0, self.pack.count - 1
+            index = self.pack.frame_index(
+                now - self.frame_started_at, loop=True, start=start, end=end
+            )
             if index != self.frame_index:
                 self.frame_index = index
                 changed = True
@@ -228,7 +255,9 @@ class XiaoboApp:
 
     def on_right_click(self) -> None:
         x, y = w32.cursor_pos()
-        entries = menu_model.build_pet_menu(self.catalog, self.always_on_top, autostart.is_enabled())
+        entries = menu_model.build_pet_menu(
+            self.catalog, self.always_on_top, autostart.is_enabled(), self.quiet_key
+        )
         cmd = self._popup(entries, x, y)
         if cmd:
             self.handle_command(cmd)
@@ -239,7 +268,7 @@ class XiaoboApp:
     def on_tray_menu(self) -> None:
         x, y = w32.cursor_pos()
         entries = menu_model.build_tray_menu(
-            self.catalog, self.always_on_top, autostart.is_enabled(), self.visible
+            self.catalog, self.always_on_top, autostart.is_enabled(), self.visible, self.quiet_key
         )
         cmd = self._popup(entries, x, y)
         if cmd:
@@ -275,7 +304,7 @@ class XiaoboApp:
     def hide(self, now: Optional[int] = None) -> None:
         current = self.now() if now is None else now
         self.controller.reset_idle(current)
-        self.pack = self.cache.get(self.catalog.idle.key)
+        self.pack = self.cache.get(self.controller.current.key)
         self.frame_index = 0
         self.frame_started_at = current
         self.action_bubble = ""
@@ -288,13 +317,13 @@ class XiaoboApp:
     def show(self, now: Optional[int] = None) -> None:
         current = self.now() if now is None else now
         self.controller.start(current)
-        self.pack = self.cache.get(self.catalog.idle.key)
+        self.pack = self.cache.get(self.controller.current.key)
         self.frame_index = 0
         self.frame_started_at = current
         self.action_bubble = ""
         self.flash_text = ""
         self.visible = True
-        # 先画好端坐首帧再显示窗口（与启动时一致），避免显示瞬间闪出隐藏前的旧画面
+        # 先画好首帧再显示窗口（与启动时一致），避免显示瞬间闪出隐藏前的旧画面
         self._paint(current)
         self.window.show(activate=False)
         if self.tray is not None:
@@ -327,6 +356,36 @@ class XiaoboApp:
         self.window.set_topmost(self.always_on_top)
         self._save_config()
         self._flash(FLASH_TOPMOST_ON if self.always_on_top else FLASH_TOPMOST_OFF, 2000, current)
+        if self.visible:
+            self._paint(current)
+
+    def set_quiet_action(self, key: Optional[str], now: Optional[int] = None) -> None:
+        """开启/切换/关闭安静模式。
+
+        ``key`` 为持续动作 key（端坐 / 忙一会儿 / 打盹 / 趴下休息）时进入安静模式并一直循环该动作；
+        为 ``None`` 时关闭安静模式，恢复 8～20 秒随机。
+        """
+        current = self.now() if now is None else now
+        if key is not None:
+            if key not in actions_module.QUIET_LOOP_RANGES:
+                self.log.warning("未知安静模式动作：%s", key)
+                return
+            # 先加载持续动作帧包再改状态，避免加载期间状态与画面不一致
+            pack = self.cache.get(key)
+            action = self.controller.set_quiet(True, current, key)
+            self._enter_quiet_loop(action, current, pack=pack)
+            self.flash_text = ""
+            self._flash(FLASH_QUIET_ON, 2000, current)
+        else:
+            self.controller.set_quiet(False, current)
+            if self.controller.is_idle:
+                # 从持续动作循环退出：画面同步回端坐首帧并重新计时
+                self.pack = self.cache.get(self.catalog.idle.key)
+                self.frame_index = 0
+                self.frame_started_at = current
+                self.action_bubble = ""
+            self.flash_text = ""
+            self._flash(FLASH_QUIET_OFF, 2000, current)
         if self.visible:
             self._paint(current)
 
@@ -367,7 +426,17 @@ class XiaoboApp:
             self.toggle_topmost(current)
         elif cmd_id == menu_model.CMD_AUTOSTART:
             self.toggle_autostart(current)
-        elif cmd_id == menu_model.CMD_HIDE:
+        elif cmd_id == menu_model.CMD_QUIET_OFF:
+            self.set_quiet_action(None, current)
+        else:
+            quiet_index = menu_model.quiet_index_from_command(cmd_id, len(actions_module.QUIET_ACTIONS))
+            if quiet_index is not None:
+                self.set_quiet_action(actions_module.QUIET_ACTIONS[quiet_index][0], current)
+                return
+            self._dispatch_misc_command(cmd_id, current)
+
+    def _dispatch_misc_command(self, cmd_id: int, current: int) -> None:
+        if cmd_id == menu_model.CMD_HIDE:
             self.hide(current)
         elif cmd_id == menu_model.CMD_TOGGLE:
             self.toggle_visible(current)

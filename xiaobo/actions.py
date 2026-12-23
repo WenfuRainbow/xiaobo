@@ -55,6 +55,19 @@ AMBIENT_KEYS: tuple[str, ...] = (
 EXPECTED_ACTION_COUNT = 24
 IDLE_KEY = "idle"
 
+# 安静模式可维持的持续动作：(key, 菜单标签, 循环帧范围)。
+# 帧范围为闭区间 [start, end]，取动作中段姿态最稳定的片段做循环，
+# 避开每个视频开头的预备和结尾的收势，让安静模式下一直保持同一个状态。
+QUIET_ACTIONS: tuple[tuple[str, str, tuple[int, int]], ...] = (
+    ("idle", "端坐", (0, 95)),
+    ("working", "忙一会儿", (45, 53)),
+    ("sleep-wake", "打盹", (51, 65)),
+    ("loaf-rest", "趴下休息", (51, 62)),
+)
+QUIET_LOOP_RANGES: dict[str, tuple[int, int]] = {
+    key: loop_range for key, _label, loop_range in QUIET_ACTIONS
+}
+
 
 @dataclass(frozen=True)
 class Action:
@@ -105,6 +118,15 @@ class ActionCatalog:
             raise ValueError("AMBIENT_KEYS 有重复")
         if IDLE_KEY in AMBIENT_KEYS:
             raise ValueError("AMBIENT_KEYS 不应包含待机动作 idle")
+        quiet_keys = [k for k, _label, _range in QUIET_ACTIONS]
+        unknown_quiet = [k for k in quiet_keys if k not in keys]
+        if unknown_quiet:
+            raise ValueError("QUIET_ACTIONS 包含未知动作：%s" % unknown_quiet)
+        if len(set(quiet_keys)) != len(quiet_keys):
+            raise ValueError("QUIET_ACTIONS 有重复")
+        for key, _label, (start, end) in QUIET_ACTIONS:
+            if start < 0 or end < start or end >= 96:
+                raise ValueError("QUIET_ACTIONS 循环帧范围无效：%s %s" % (key, (start, end)))
 
         self.actions: tuple[Action, ...] = tuple(sorted(items, key=lambda a: a.num))
         self._by_key = {a.key: a for a in self.actions}

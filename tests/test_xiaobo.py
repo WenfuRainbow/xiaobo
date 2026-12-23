@@ -151,9 +151,26 @@ class AssetTests(unittest.TestCase):
         self.assertEqual(pack.frame_index(pack.total_ms, loop=True), 0)
         self.assertEqual(pack.frame_index(-50, loop=True), 0)
         self.assertEqual(pack.frame_index(pack.total_ms - 1, loop=True), pack.count - 1)
+        # 只循环中间一段帧（安静模式的持续动作）
+        start, end = 45, 53
+        first_in = pack._ends[start - 1]
+        last_in = pack._ends[end]
+        span = last_in - first_in
+        self.assertEqual(pack.frame_index(0, loop=True, start=start, end=end), start)
+        self.assertEqual(pack.frame_index(span - 1, loop=True, start=start, end=end), end)
+        self.assertEqual(pack.frame_index(span, loop=True, start=start, end=end), start)
+        self.assertEqual(
+            pack.frame_index(first_in + pack.durations[start], loop=True, start=start, end=end), start + 1
+        )
+        with self.assertRaises(ValueError):
+            pack.frame_index(0, loop=True, start=-1, end=3)
+        with self.assertRaises(ValueError):
+            pack.frame_index(0, loop=True, start=5, end=4)
+        with self.assertRaises(ValueError):
+            pack.frame_index(0, loop=True, start=0, end=pack.count)
 
     def test_bubbles_cover_all_action_and_flash_texts(self) -> None:
-        self.assertEqual(len(self.bubbles), 31)
+        self.assertEqual(len(self.bubbles), 33)
         for action in self.catalog:
             if action.is_idle:
                 continue
@@ -307,6 +324,45 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             ctrl.trigger("fly", 0)
 
+    def test_quiet_mode_sustains_action_and_ignores_due_random(self) -> None:
+        self.assertEqual([k for k, _l, _r in actions_module.QUIET_ACTIONS], ["idle", "working", "sleep-wake", "loaf-rest"])
+        ctrl = controller_module.Controller(self.catalog, random.Random(1))
+        ctrl.start(0)
+        # 默认端坐；也可以选择忙一会儿 / 打盹 / 趴下休息
+        ctrl.set_quiet(True, 100)
+        self.assertTrue(ctrl.quiet_mode)
+        self.assertTrue(ctrl.is_idle)
+        self.assertTrue(ctrl.is_looping)
+        self.assertIsNone(ctrl.due_random(ctrl.next_random_at + 500000))
+        action = ctrl.set_quiet(True, 200, "working")
+        self.assertEqual(action.key, "working")
+        self.assertEqual(ctrl.current.key, "working")
+        self.assertFalse(ctrl.is_idle)
+        self.assertTrue(ctrl.is_looping)
+        self.assertEqual(ctrl.quiet_loop_range, actions_module.QUIET_LOOP_RANGES["working"])
+        self.assertIsNone(ctrl.due_random(ctrl.next_random_at + 500000))
+        # 安静模式下仍可手动播放一次，播完回到持续动作（不是端坐）且不会自动随机
+        self.assertEqual(ctrl.trigger("sniff-camera", 300).key, "sniff-camera")
+        self.assertFalse(ctrl.is_looping)
+        self.assertIsNone(ctrl.due_random(ctrl.next_random_at + 500000))
+        ctrl.finish_action(5000)
+        self.assertEqual(ctrl.current.key, "working")
+        self.assertTrue(ctrl.is_looping)
+        self.assertIsNone(ctrl.due_random(ctrl.next_random_at + 500000))
+        # 切换到睡觉
+        self.assertEqual(ctrl.set_quiet(True, 5100, "sleep-wake").key, "sleep-wake")
+        self.assertEqual(ctrl.quiet_key, "sleep-wake")
+        self.assertTrue(ctrl.is_looping)
+        with self.assertRaises(KeyError):
+            ctrl.set_quiet(True, 5200, "sniff-camera")
+        # 退出安静模式：从现在重新计时，到点后会随机
+        ctrl.set_quiet(False, 6000)
+        self.assertFalse(ctrl.quiet_mode)
+        self.assertTrue(ctrl.is_idle)
+        self.assertGreaterEqual(ctrl.next_random_at - 6000, 8000)
+        self.assertLessEqual(ctrl.next_random_at - 6000, 20000)
+        self.assertIsNotNone(ctrl.due_random(ctrl.next_random_at))
+
 
 class ConfigTests(unittest.TestCase):
     def test_default_position_is_bottom_right(self) -> None:
@@ -370,6 +426,11 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(action_items[1].label, "11 打盹")
         labels = {it.id: it.label for it in items}
         self.assertEqual(labels[menu_module.CMD_RANDOM], "随机来一个动作")
+        self.assertEqual(labels[menu_module.CMD_QUIET_OFF], "关闭（正常随机）")
+        self.assertEqual(labels[menu_module.quiet_command_id(0)], "端坐")
+        self.assertEqual(labels[menu_module.quiet_command_id(1)], "忙一会儿")
+        self.assertEqual(labels[menu_module.quiet_command_id(2)], "打盹")
+        self.assertEqual(labels[menu_module.quiet_command_id(3)], "趴下休息")
         self.assertEqual(labels[menu_module.CMD_RESET], "回到右下角")
         self.assertEqual(labels[menu_module.CMD_HIDE], "隐藏小波")
         self.assertEqual(labels[menu_module.CMD_ABOUT], "关于小波")
@@ -377,13 +438,25 @@ class MenuTests(unittest.TestCase):
         by_id = {it.id: it for it in items}
         self.assertTrue(by_id[menu_module.CMD_TOPMOST].checked)
         self.assertFalse(by_id[menu_module.CMD_AUTOSTART].checked)
-        # 「手动触发动作（24）」子菜单存在，内部用三条分隔线分成四组
+        self.assertTrue(by_id[menu_module.CMD_QUIET_OFF].checked)
+        self.assertFalse(by_id[menu_module.quiet_command_id(0)].checked)
+        quiet_items = self._flat(menu_module.build_pet_menu(self.catalog, False, False, "working"))
+        quiet_by_id = {it.id: it for it in quiet_items}
+        self.assertFalse(quiet_by_id[menu_module.CMD_QUIET_OFF].checked)
+        self.assertTrue(quiet_by_id[menu_module.quiet_command_id(1)].checked)
+        self.assertFalse(quiet_by_id[menu_module.quiet_command_id(0)].checked)
+        quiet_tray = self._flat(menu_module.build_tray_menu(self.catalog, False, False, True, "sleep-wake"))
+        quiet_tray_by_id = {it.id: it for it in quiet_tray}
+        self.assertTrue(quiet_tray_by_id[menu_module.quiet_command_id(2)].checked)
+        # 「安静模式」与「手动触发动作（24）」两个子菜单
         subs = [e for e in entries if isinstance(e, menu_module.SubMenu)]
-        self.assertEqual(len(subs), 1)
-        self.assertIn("24", subs[0].label)
-        seps = [e for e in subs[0].items if isinstance(e, menu_module.MenuSeparator)]
-        self.assertEqual(len(seps), 3)
+        self.assertEqual(len(subs), 2)
+        quiet_sub = next(s for s in subs if s.label == "安静模式")
+        manual_sub = next(s for s in subs if "24" in s.label)
+        self.assertEqual(len([e for e in manual_sub.items if isinstance(e, menu_module.MenuSeparator)]), 3)
+        self.assertEqual(len([e for e in quiet_sub.items if isinstance(e, menu_module.MenuSeparator)]), 1)
         self.assertIsNone(menu_module.action_index_from_command(9999, 24))
+        self.assertIsNone(menu_module.quiet_index_from_command(9999, 4))
 
     def test_tray_menu_toggle_label_follows_visibility(self) -> None:
         visible = self._flat(menu_module.build_tray_menu(self.catalog, False, True, True))
@@ -834,12 +907,12 @@ class AppFlowTests(unittest.TestCase):
         menu = self._last_root_menu()
         self.assertTrue(menu.destroyed)
         self.assertEqual(menu.tracked, (self.window.hwnd, 300, 400))
-        # 顶层菜单：随机 / 分隔 / 手动子菜单 / ...
+        # 顶层菜单：随机 / 安静模式子菜单 / 手动子菜单 / ...
         kinds = [it[0] for it in menu.items]
         self.assertEqual(kinds[0], "item")
-        sub = [it for it in menu.items if it[0] == "sub"][0]
-        self.assertIn("手动触发动作", sub[1])
-        child_items = [it for it in sub[2].items if it[0] == "item"]
+        subs = [it for it in menu.items if it[0] == "sub"]
+        self.assertEqual([it[1] for it in subs], ["安静模式", "手动触发动作（24）"])
+        child_items = [it for it in subs[1][2].items if it[0] == "item"]
         self.assertEqual(len(child_items), 24)
         self.assertEqual(child_items[0][2], "01 端坐（待机）")
         self.assertEqual(self.app.controller.current.key, "head-tilt")
@@ -971,6 +1044,100 @@ class AppFlowTests(unittest.TestCase):
             self._expected(target, 0, app.catalog.get(target).bubble),
         )
         self.assertEqual(len(self.window.paints), paints_before + 1)
+
+    def test_19_quiet_mode_sustains_chosen_action_until_disabled_and_not_persisted(self) -> None:
+        now = self.clock[0]
+        qi = {k: i for i, (k, _label, _loop_range) in enumerate(actions_module.QUIET_ACTIONS)}
+        # 选择「忙一会儿」：一直循环在稳定帧段里，不回到端坐、不自动随机
+        self.app.handle_command(menu_module.quiet_command_id(qi["working"]), now)
+        self.assertTrue(self.app.quiet_mode)
+        self.assertEqual(self.app.quiet_key, "working")
+        self.assertEqual(self.app.controller.current.key, "working")
+        self.assertTrue(self.app.controller.is_looping)
+        self.assertFalse(self.app.controller.is_idle)
+        self.assertEqual(self.app.pack.key, "working")
+        self.assertEqual(self.app.action_bubble, "")
+        self.assertEqual(self.app.flash_text, texts.FLASH_QUIET_ON)
+        self.assertEqual(self.window.paints[-1], self._expected("working", 0, texts.FLASH_QUIET_ON))
+        pack = self.app.cache.get("working")
+        start, end = actions_module.QUIET_LOOP_RANGES["working"]
+        t = now + pack.total_ms + 600000
+        self.clock[0] = t
+        self.app.tick(t)
+        self.assertTrue(self.app.quiet_mode)
+        self.assertEqual(self.app.controller.current.key, "working")
+        self.assertTrue(self.app.controller.is_looping)
+        self.assertEqual(self.app.pack.key, "working")
+        self.assertGreaterEqual(self.app.frame_index, start)
+        self.assertLessEqual(self.app.frame_index, end)
+        self.assertEqual(self.app.action_bubble, "")
+        self.assertEqual(self.app.flash_text, "")
+        self.assertEqual(self.window.paints[-1], self._expected("working", self.app.frame_index))
+        # 手动动作仍能播一次，播完回到「忙一会儿」循环继续安静
+        self.clock[0] = t + 100
+        self.app.handle_command(menu_module.action_command_id(self.catalog.index_of("reach-paw")), self.clock[0])
+        self.assertEqual(self.app.controller.current.key, "reach-paw")
+        self.assertFalse(self.app.controller.is_looping)
+        self.assertEqual(self.app.action_bubble, self.catalog.get("reach-paw").bubble)
+        one = self.app.cache.get("reach-paw")
+        end_t = self.clock[0] + one.total_ms
+        self.clock[0] = end_t
+        self.app.tick(end_t)
+        self.assertEqual(self.app.controller.current.key, "working")
+        self.assertTrue(self.app.controller.is_looping)
+        self.assertEqual(self.app.pack.key, "working")
+        self.assertEqual(self.app.frame_index, 0)
+        self.assertEqual(self.app.action_bubble, "")
+        # 切换到「打盹」：同样一直循环在打盹的稳定片段里
+        switch = end_t + 100
+        self.clock[0] = switch
+        self.app.handle_command(menu_module.quiet_command_id(qi["sleep-wake"]), switch)
+        self.assertEqual(self.app.quiet_key, "sleep-wake")
+        self.assertEqual(self.app.pack.key, "sleep-wake")
+        self.assertEqual(self.window.paints[-1], self._expected("sleep-wake", 0, texts.FLASH_QUIET_ON))
+        sleep_pack = self.app.cache.get("sleep-wake")
+        s2, e2 = actions_module.QUIET_LOOP_RANGES["sleep-wake"]
+        t2 = switch + sleep_pack.total_ms * 2 + 100000
+        self.clock[0] = t2
+        self.app.tick(t2)
+        self.assertEqual(self.app.controller.current.key, "sleep-wake")
+        self.assertTrue(self.app.controller.is_looping)
+        self.assertGreaterEqual(self.app.frame_index, s2)
+        self.assertLessEqual(self.app.frame_index, e2)
+        # 隐藏再显示仍回到安静模式的持续动作，不丢安静模式
+        self.clock[0] = t2 + 10
+        self.app.hide(self.clock[0])
+        self.clock[0] += 1000
+        self.app.show(self.clock[0])
+        self.assertTrue(self.app.quiet_mode)
+        self.assertEqual(self.app.quiet_key, "sleep-wake")
+        self.assertEqual(self.app.controller.current.key, "sleep-wake")
+        self.assertEqual(self.app.pack.key, "sleep-wake")
+        # 关闭安静模式：提示并恢复 8～20 秒随机
+        self.app.handle_command(menu_module.CMD_QUIET_OFF, self.clock[0])
+        self.assertFalse(self.app.quiet_mode)
+        self.assertEqual(self.app.quiet_key, "")
+        self.assertEqual(self.app.flash_text, texts.FLASH_QUIET_OFF)
+        self.assertTrue(self.app.controller.is_idle)
+        self.assertEqual(self.app.controller.current.key, "idle")
+        self.assertEqual(self.app.pack.key, "idle")
+        self.assertEqual(self.app.frame_index, 0)
+        self.assertEqual(self.window.paints[-1], self._expected("idle", 0, texts.FLASH_QUIET_OFF))
+        due = self.app.controller.next_random_at
+        self.assertGreaterEqual(due - self.clock[0], 8000)
+        self.assertLessEqual(due - self.clock[0], 20000)
+        self.clock[0] = due
+        self.app.tick(due)
+        self.assertFalse(self.app.controller.is_idle)
+        self.assertIn(self.app.controller.current.key, actions_module.AMBIENT_KEYS)
+        # 安静模式不持久化：重新启动默认关闭
+        app2 = app_module.XiaoboApp(
+            ROOT, config_dir=self.config_dir, rng=random.Random(9), logger=logging.getLogger("xiaobo-test")
+        )
+        self.assertFalse(app2.quiet_mode)
+        self.assertEqual(app2.quiet_key, "")
+        self.assertFalse(app2.controller.quiet_mode)
+        self.assertEqual(app2.controller.next_random_at - self.clock[0] >= 8000, True)
 
 
 if __name__ == "__main__":
