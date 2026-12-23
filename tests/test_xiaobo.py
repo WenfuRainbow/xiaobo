@@ -1,0 +1,977 @@
+"""小波桌宠离线测试：资源完整性、动作状态机、配置、菜单与整流程（模拟窗口）。"""
+
+from __future__ import annotations
+
+import ast
+import base64
+import json
+import logging
+import os
+import random
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from xiaobo import actions as actions_module  # noqa: E402
+from xiaobo import app as app_module  # noqa: E402
+from xiaobo import autostart  # noqa: E402
+from xiaobo import bubbles as bubbles_module  # noqa: E402
+from xiaobo import config as config_module  # noqa: E402
+from xiaobo import controller as controller_module  # noqa: E402
+from xiaobo import frames as frames_module  # noqa: E402
+from xiaobo import menu as menu_module  # noqa: E402
+from xiaobo import render as render_module  # noqa: E402
+from xiaobo import texts  # noqa: E402
+from xiaobo import win32 as w32  # noqa: E402
+
+ASSETS = ROOT / "assets"
+WORK = (0, 0, 1920, 1040)
+VIRTUAL = (0, 0, 1920, 1080)
+ZERO_TOP = bytes(render_module.BUBBLE_BYTES)
+
+
+def _compose(frame, strip=None) -> bytes:
+    return bytes(render_module.Composer().compose(frame, strip))
+
+
+def _premultiply_ok(data: bytes) -> bool:
+    """粗略检查预乘不变量：每个像素 B、G、R 都不大于 A。"""
+    step = 4
+    total = len(data)
+    for i in range(0, total, step):
+        a = data[i + 3]
+        if data[i] > a or data[i + 1] > a or data[i + 2] > a:
+            return False
+    return True
+
+
+class AssetTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.catalog = actions_module.load_catalog(ASSETS)
+        cls.bubbles = bubbles_module.load_bubbles(ASSETS)
+
+    def test_catalog_has_24_actions_in_order(self) -> None:
+        self.assertEqual(len(self.catalog), 24)
+        self.assertEqual([a.num for a in self.catalog], list(range(1, 25)))
+        self.assertEqual(len({a.key for a in self.catalog}), 24)
+        self.assertTrue(self.catalog.idle.is_idle)
+        self.assertEqual(self.catalog.idle.bubble, "")
+        for action in self.catalog:
+            self.assertEqual(action.file, "frames/%s.xbf" % action.key)
+            self.assertTrue((ASSETS / action.file).exists(), action.file)
+            if not action.is_idle:
+                self.assertTrue(action.bubble, action.key)
+        self.assertEqual(len(self.catalog.random_pool), 11)
+        self.assertEqual([a.key for a in self.catalog.random_pool], list(actions_module.AMBIENT_KEYS))
+        self.assertTrue(all(not a.is_idle for a in self.catalog.random_pool))
+        self.assertEqual(len(self.catalog.manual_only_pool), 12)
+        self.assertTrue(all(not a.is_idle for a in self.catalog.manual_only_pool))
+        self.assertFalse(set(a.key for a in self.catalog.random_pool) & set(a.key for a in self.catalog.manual_only_pool))
+        grouped = [k for _t, group in actions_module.GROUPS for k in group]
+        self.assertEqual(len(grouped), 24)
+
+    def test_frame_packs_are_valid(self) -> None:
+        for action in self.catalog:
+            pack = frames_module.load_pack(ASSETS / action.file, action.key)
+            self.assertEqual((pack.width, pack.height), (236, 236))
+            self.assertEqual(pack.count, 96, action.key)
+            self.assertEqual(pack.durations[0], 42, action.key)
+            self.assertAlmostEqual(pack.total_ms / 1000.0, 4.032, delta=0.01)
+            first = pack.frame(0)
+            self.assertEqual(len(first), 236 * 236 * 4)
+            self.assertTrue(_premultiply_ok(bytes(first[0:4096])), action.key)
+            # 画面必须真的不透明：统计 alpha>0 的像素比例
+            alpha = first[3::4]
+            visible = sum(1 for a in alpha if a > 0)
+            self.assertGreater(visible / float(236 * 236), 0.15, action.key)
+
+    def test_contact_shadow_is_localized_not_full_width_band(self) -> None:
+        """旧版把白底地面整行转成半透明灰条；现在阴影只出现在猫脚附近。"""
+        pack = frames_module.load_pack(ASSETS / self.catalog.idle.file, "idle")
+        for frame_idx in (0, 20, 60):
+            frame = pack.frame(frame_idx)
+            alpha = frame[3::4]
+            bottom = alpha[(236 - 8) * 236 :]
+            visible = sum(1 for a in bottom if a > 8)
+            self.assertLess(visible, 236 * 2, "idle 帧 %d 底部阴影过宽" % frame_idx)
+            # 左右下角应完全透明（窗口透明区域可以穿透点击）
+            for y in (235, 234, 230):
+                row = alpha[y * 236 : (y + 1) * 236]
+                self.assertEqual(max(row[:24]), 0, "左下角不透明")
+                self.assertEqual(max(row[-24:]), 0, "右下角不透明")
+
+    def test_paws_stay_opaque_after_matte(self) -> None:
+        """脚爪区域不能被抠像填成透明洞（旧参数下多个动作的左脚/前爪缺块）。"""
+        cases = (
+            ("idle", 0, 60, 200, 185, 232, 0.58),
+            ("waking", 48, 141, 184, 170, 207, 0.90),
+            ("pounce-play", 48, 62, 96, 196, 228, 0.50),
+            ("stretch", 32, 30, 200, 200, 232, 0.28),
+            ("chase-tail", 16, 60, 200, 190, 230, 0.55),
+        )
+        packs = {}
+        for key, frame_idx, x0, x1, y0, y1, minimum in cases:
+            if key not in packs:
+                packs[key] = frames_module.load_pack(ASSETS / "frames" / (key + ".xbf"), key)
+            frame = packs[key].frame(frame_idx)
+            alpha = frame[3::4]
+            opaque = 0
+            for y in range(y0, y1):
+                row = alpha[y * 236 : (y + 1) * 236]
+                opaque += sum(1 for a in row[x0:x1] if a > 128)
+            ratio = opaque / float((x1 - x0) * (y1 - y0))
+            self.assertGreater(ratio, minimum, "%s 帧 %d 脚爪缺失" % (key, frame_idx))
+
+    def test_frame_pack_rejects_corrupt_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.xbf"
+            bad.write_bytes(b"NOPE" + b"\x00" * 40)
+            with self.assertRaises(frames_module.FramePackError):
+                frames_module.load_pack(bad)
+            bad.write_bytes(b"XBF1" + struct.pack("<HHHH", 1, 1, 1, 0) + b"\x01\x00" + b"\x00")
+            with self.assertRaises(frames_module.FramePackError):
+                frames_module.load_pack(bad)
+
+    def test_frame_index_timing(self) -> None:
+        pack = frames_module.load_pack(ASSETS / self.catalog.idle.file, "idle")
+        first = pack.durations[0]
+        self.assertEqual(pack.frame_index(0, loop=False), 0)
+        self.assertEqual(pack.frame_index(first - 1, loop=False), 0)
+        self.assertEqual(pack.frame_index(first, loop=False), 1)
+        self.assertEqual(pack.frame_index(pack.total_ms - 1, loop=False), pack.count - 1)
+        self.assertEqual(pack.frame_index(pack.total_ms, loop=False), pack.count)
+        self.assertEqual(pack.frame_index(pack.total_ms, loop=True), 0)
+        self.assertEqual(pack.frame_index(-50, loop=True), 0)
+        self.assertEqual(pack.frame_index(pack.total_ms - 1, loop=True), pack.count - 1)
+
+    def test_bubbles_cover_all_action_and_flash_texts(self) -> None:
+        self.assertEqual(len(self.bubbles), 31)
+        for action in self.catalog:
+            if action.is_idle:
+                continue
+            self.assertIn(action.bubble, self.bubbles)
+        for name in dir(texts):
+            if name.startswith("FLASH_"):
+                self.assertIn(getattr(texts, name), self.bubbles, name)
+        for text, strip in self.bubbles.items():
+            self.assertEqual(len(strip), render_module.BUBBLE_BYTES, text)
+            self.assertTrue(_premultiply_ok(strip[:4000]), text)
+            self.assertNotEqual(strip, ZERO_TOP, text)
+
+    def test_icon_exists(self) -> None:
+        self.assertGreater((ASSETS / "xiaobo.ico").stat().st_size, 1000)
+
+    def test_frame_cache_lru_keeps_idle(self) -> None:
+        cache = frames_module.FrameCache(self.catalog, ASSETS, max_items=3)
+        for key in ("idle", "meow", "stretch", "yawn"):
+            self.assertEqual(cache.get(key).key, key)
+        self.assertEqual(cache.loaded_keys(), ("idle", "stretch", "yawn"))
+        cache.get("stretch")
+        cache.get("head-tilt")
+        self.assertEqual(cache.loaded_keys(), ("idle", "stretch", "head-tilt"))
+        with self.assertRaises(KeyError):
+            cache.get("not-a-real-action")
+
+    def test_composer_layout(self) -> None:
+        frame = bytes((i % 251 for i in range(render_module.PET_BYTES)))
+        strip = bytes((255 - (i % 200) for i in range(render_module.BUBBLE_BYTES)))
+        out = _compose(frame, strip)
+        self.assertEqual(len(out), render_module.WINDOW_BYTES)
+        self.assertEqual(out[: render_module.BUBBLE_BYTES], strip)
+        self.assertEqual(out[render_module.BUBBLE_BYTES :], frame)
+        out2 = _compose(frame, None)
+        self.assertEqual(out2[: render_module.BUBBLE_BYTES], ZERO_TOP)
+        self.assertEqual(out2[render_module.BUBBLE_BYTES :], frame)
+        with self.assertRaises(ValueError):
+            render_module.Composer().compose(b"short")
+        with self.assertRaises(ValueError):
+            render_module.Composer().compose(frame, b"short")
+
+    def test_runtime_has_no_third_party_or_opencode_imports(self) -> None:
+        forbidden = {"PIL", "numpy", "tkinter", "PyQt5", "PyQt6", "PySide6", "webview", "pystray", "opencode"}
+        for py in sorted((ROOT / "xiaobo").glob("*.py")):
+            tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+            for node in ast.walk(tree):
+                names = []
+                if isinstance(node, ast.Import):
+                    names = [alias.name.split(".")[0] for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    names = [node.module.split(".")[0]]
+                for name in names:
+                    self.assertNotIn(name, forbidden, "%s 引用了 %s" % (py.name, name))
+
+
+class ControllerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.catalog = actions_module.load_catalog(ASSETS)
+
+    def test_initial_idle_wait_window(self) -> None:
+        for seed in range(30):
+            ctrl = controller_module.Controller(self.catalog, random.Random(seed))
+            ctrl.start(1000)
+            self.assertTrue(ctrl.is_idle)
+            self.assertGreaterEqual(ctrl.next_random_at - 1000, 8000)
+            self.assertLessEqual(ctrl.next_random_at - 1000, 20000)
+            self.assertIsNone(ctrl.due_random(ctrl.next_random_at - 1))
+
+    def test_due_random_then_finish(self) -> None:
+        ctrl = controller_module.Controller(self.catalog, random.Random(1))
+        ctrl.start(0)
+        due = ctrl.next_random_at
+        action = ctrl.due_random(due)
+        self.assertIsNotNone(action)
+        self.assertFalse(action.is_idle)
+        self.assertEqual(ctrl.current, action)
+        self.assertIsNone(ctrl.due_random(due + 1000))
+        ctrl.finish_action(due + 3990)
+        self.assertTrue(ctrl.is_idle)
+        self.assertEqual(ctrl.next_random_at - (due + 3990) >= 8000, True)
+        self.assertEqual(ctrl.next_random_at - (due + 3990) <= 20000, True)
+
+    def test_random_never_repeats_and_covers_ambient_pool_only(self) -> None:
+        ctrl = controller_module.Controller(self.catalog, random.Random(20261223))
+        ctrl.start(0)
+        seen = {}
+        prev = None
+        now = 0
+        for _ in range(600):
+            now = ctrl.next_random_at
+            action = ctrl.due_random(now)
+            self.assertIsNotNone(action)
+            self.assertNotEqual(action.key, "idle")
+            self.assertIn(action.key, actions_module.AMBIENT_KEYS)
+            self.assertNotEqual(action.key, prev)
+            seen[action.key] = seen.get(action.key, 0) + 1
+            prev = action.key
+            now += 3990
+            ctrl.finish_action(now)
+        self.assertEqual(set(seen), set(actions_module.AMBIENT_KEYS))
+        self.assertGreater(min(seen.values()), 10)
+
+    def test_manual_only_actions_never_auto_play_but_can_be_triggered(self) -> None:
+        manual_only = set(a.key for a in self.catalog.manual_only_pool)
+        self.assertEqual(len(manual_only), 12)
+        ctrl = controller_module.Controller(self.catalog, random.Random(11))
+        ctrl.start(0)
+        for _ in range(300):
+            action = ctrl.trigger_random(100)
+            self.assertNotIn(action.key, manual_only)
+            self.assertIn(action.key, actions_module.AMBIENT_KEYS)
+        for key in sorted(manual_only):
+            got = ctrl.trigger(key, 200)
+            self.assertEqual(got.key, key)
+            self.assertEqual(ctrl.current.key, key)
+
+    def test_manual_trigger_all_actions(self) -> None:
+        ctrl = controller_module.Controller(self.catalog, random.Random(3))
+        ctrl.start(100)
+        for action in self.catalog:
+            got = ctrl.trigger(action.key, 1000)
+            self.assertEqual(got.key, action.key)
+            self.assertEqual(ctrl.current.key, action.key)
+            if action.is_idle:
+                self.assertTrue(ctrl.is_idle)
+                self.assertTrue(ctrl.next_random_at >= 1000 + 8000)
+            else:
+                self.assertFalse(ctrl.is_idle)
+                self.assertEqual(ctrl.last_random_key, action.key)
+
+    def test_random_avoids_manual_action_and_previous(self) -> None:
+        ctrl = controller_module.Controller(self.catalog, random.Random(5))
+        ctrl.start(0)
+        for manual in ("meow", "stretch", "yawn", "making"):
+            ctrl.trigger(manual, 100)
+            for _ in range(25):
+                action = ctrl.trigger_random(100)
+                self.assertNotEqual(action.key, manual)
+                self.assertNotEqual(action.key, "idle")
+                self.assertIn(action.key, actions_module.AMBIENT_KEYS)
+                # 连续随机也不会和上一个随机动作相同
+                prev = action.key
+                action = ctrl.trigger_random(100)
+                self.assertNotEqual(action.key, prev)
+                self.assertIn(action.key, actions_module.AMBIENT_KEYS)
+                ctrl.trigger(manual, 100)
+
+    def test_trigger_unknown_raises(self) -> None:
+        ctrl = controller_module.Controller(self.catalog, random.Random(5))
+        with self.assertRaises(KeyError):
+            ctrl.trigger("fly", 0)
+
+
+class ConfigTests(unittest.TestCase):
+    def test_default_position_is_bottom_right(self) -> None:
+        self.assertEqual(config_module.default_position(WORK), (1660, 764))
+
+    def test_clamp(self) -> None:
+        self.assertEqual(config_module.clamp_position(-9999, -9999, VIRTUAL), (-172, 0))
+        self.assertEqual(config_module.clamp_position(9999, 9999, VIRTUAL), (1856, 1032))
+        self.assertEqual(config_module.clamp_position(100, 200, VIRTUAL), (100, 200))
+
+    def test_load_default_and_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            state = config_module.load_state(path, WORK, VIRTUAL)
+            self.assertEqual(state, {"x": 1660, "y": 764, "always_on_top": True})
+            self.assertTrue(config_module.save_state(path, 300, 220, False))
+            state = config_module.load_state(path, WORK, VIRTUAL)
+            self.assertEqual(state, {"x": 300, "y": 220, "always_on_top": False})
+
+    def test_offscreen_or_corrupt_falls_back_but_keeps_topmost(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"x": 9000, "y": 9000, "always_on_top": False}), encoding="utf-8")
+            state = config_module.load_state(path, WORK, VIRTUAL)
+            self.assertEqual(state, {"x": 1660, "y": 764, "always_on_top": False})
+            path.write_text("{broken", encoding="utf-8")
+            self.assertEqual(config_module.load_state(path, WORK, VIRTUAL)["always_on_top"], True)
+            path.write_text(json.dumps({"x": "a", "y": None}), encoding="utf-8")
+            self.assertEqual(config_module.load_state(path, WORK, VIRTUAL)["x"], 1660)
+            path.write_text('{"x": NaN, "y": Infinity, "always_on_top": false}', encoding="utf-8")
+            bad_float = config_module.load_state(path, WORK, VIRTUAL)
+            self.assertEqual(bad_float, {"x": 1660, "y": 764, "always_on_top": False})
+
+    def test_save_failure_returns_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = Path(tmp) / "file"
+            blocker.write_text("x", encoding="utf-8")
+            self.assertFalse(config_module.save_state(blocker / "config.json", 1, 2, True))
+
+
+class MenuTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.catalog = actions_module.load_catalog(ASSETS)
+
+    def _flat(self, entries):
+        return list(menu_module.iter_items(entries))
+
+    def test_pet_menu_lists_all_actions_and_toggles(self) -> None:
+        entries = menu_module.build_pet_menu(self.catalog, True, False)
+        items = self._flat(entries)
+        action_items = [it for it in items if menu_module.action_index_from_command(it.id, 24) is not None]
+        self.assertEqual(len(action_items), 24)
+        seen_indices = set()
+        for item in action_items:
+            idx = menu_module.action_index_from_command(item.id, 24)
+            seen_indices.add(idx)
+            self.assertEqual(item.label, self.catalog.actions[idx].menu_label)
+        self.assertEqual(seen_indices, set(range(24)))
+        self.assertEqual(action_items[0].label, "01 端坐（待机）")
+        self.assertEqual(action_items[1].label, "11 打盹")
+        labels = {it.id: it.label for it in items}
+        self.assertEqual(labels[menu_module.CMD_RANDOM], "随机来一个动作")
+        self.assertEqual(labels[menu_module.CMD_RESET], "回到右下角")
+        self.assertEqual(labels[menu_module.CMD_HIDE], "隐藏小波")
+        self.assertEqual(labels[menu_module.CMD_ABOUT], "关于小波")
+        self.assertEqual(labels[menu_module.CMD_EXIT], "退出小波")
+        by_id = {it.id: it for it in items}
+        self.assertTrue(by_id[menu_module.CMD_TOPMOST].checked)
+        self.assertFalse(by_id[menu_module.CMD_AUTOSTART].checked)
+        # 「手动触发动作（24）」子菜单存在，内部用三条分隔线分成四组
+        subs = [e for e in entries if isinstance(e, menu_module.SubMenu)]
+        self.assertEqual(len(subs), 1)
+        self.assertIn("24", subs[0].label)
+        seps = [e for e in subs[0].items if isinstance(e, menu_module.MenuSeparator)]
+        self.assertEqual(len(seps), 3)
+        self.assertIsNone(menu_module.action_index_from_command(9999, 24))
+
+    def test_tray_menu_toggle_label_follows_visibility(self) -> None:
+        visible = self._flat(menu_module.build_tray_menu(self.catalog, False, True, True))
+        by_id = {it.id: it for it in visible}
+        self.assertEqual(by_id[menu_module.CMD_TOGGLE].label, "隐藏小波")
+        self.assertFalse(by_id[menu_module.CMD_TOPMOST].checked)
+        self.assertTrue(by_id[menu_module.CMD_AUTOSTART].checked)
+        self.assertEqual(len([it for it in visible if 1100 <= it.id < 1124]), 24)
+        hidden = self._flat(menu_module.build_tray_menu(self.catalog, False, True, False))
+        self.assertEqual({it.id: it for it in hidden}[menu_module.CMD_TOGGLE].label, "显示小波")
+
+    def test_idle_menu_label(self) -> None:
+        self.assertEqual(self.catalog.idle.menu_label, "01 端坐（待机）")
+        self.assertEqual(self.catalog.get("meow").menu_label, "02 喵喵叫")
+
+
+class AutostartTests(unittest.TestCase):
+    def test_create_script_escaping(self) -> None:
+        script = autostart.build_create_script(
+            Path(r"C:\Users\a'b\Startup\小波桌宠.lnk"),
+            r"C:\Py\pythonw.exe",
+            Path(r"D:\a b\xiaobo_pet.pyw"),
+            Path(r"D:\a b"),
+            Path(r"D:\a b\assets\xiaobo.ico"),
+        )
+        self.assertIn("CreateShortcut('C:\\Users\\a''b\\Startup\\小波桌宠.lnk')", script)
+        self.assertIn("$sc.TargetPath = 'C:\\Py\\pythonw.exe'", script)
+        self.assertIn("$sc.Arguments = '\"D:\\a b\\xiaobo_pet.pyw\"'", script)
+        self.assertIn("$sc.WorkingDirectory = 'D:\\a b'", script)
+        self.assertTrue(script.endswith("$sc.Save()"))
+
+    def test_encoded_command_preserves_chinese(self) -> None:
+        script = autostart.build_create_script(
+            Path(r"C:\Users\me\Startup\小波桌宠.lnk"),
+            r"C:\Py\pythonw.exe",
+            Path(r"D:\xiaobo\xiaobo-pet\xiaobo_pet.pyw"),
+            Path(r"D:\xiaobo\xiaobo-pet"),
+            Path(r"D:\xiaobo\xiaobo-pet\assets\xiaobo.ico"),
+        )
+        encoded = autostart.encode_command(script)
+        self.assertEqual(base64.b64decode(encoded).decode("utf-16le"), script)
+        fake = MagicMock(returncode=0)
+        with patch.object(autostart.subprocess, "run", return_value=fake) as run:
+            self.assertTrue(autostart._run_powershell(script))
+        args = run.call_args.args[0]
+        self.assertIn("-EncodedCommand", args)
+        self.assertNotIn("-Command", args)
+        self.assertEqual(args[args.index("-EncodedCommand") + 1], encoded)
+
+    def test_shortcut_created_under_ascii_temp_name_then_renamed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            final = Path(tmp) / autostart.SHORTCUT_NAME
+            tmp_lnk = final.with_name("xiaobo_pet_%d.lnk" % os.getpid())
+            seen = {}
+
+            def fake_run(script):
+                seen["script"] = script
+                tmp_lnk.write_bytes(b"lnk")
+                return True
+
+            with patch.object(autostart, "shortcut_path", return_value=final):
+                with patch.object(autostart, "_run_powershell", side_effect=fake_run):
+                    self.assertTrue(autostart.set_enabled(True, ROOT))
+                self.assertNotIn(autostart.SHORTCUT_NAME, seen["script"])
+                self.assertTrue(final.exists())
+                self.assertEqual([p.name for p in Path(tmp).iterdir()], [autostart.SHORTCUT_NAME])
+                with patch.object(autostart, "_run_powershell", return_value=False):
+                    self.assertFalse(autostart.set_enabled(True, ROOT))
+
+    def test_launcher_exe_prefers_pythonw(self) -> None:
+        exe = Path(autostart.launcher_exe())
+        self.assertTrue(exe.name.lower() == "pythonw.exe" or not exe.is_absolute())
+
+
+class FakeWindow:
+    created = []
+
+    def __init__(self, **kwargs) -> None:
+        self.kwargs = kwargs
+        self.x = kwargs["x"]
+        self.y = kwargs["y"]
+        self.width = kwargs["width"]
+        self.height = kwargs["height"]
+        self.hwnd = 0x1001
+        self.paints = []
+        self.visible = False
+        self.topmost = True
+        self.timers = {}
+        self.destroyed = False
+        self.show_activate = []
+        self.moved = []
+        self.events = []
+        FakeWindow.created.append(self)
+
+    def paint(self, buf) -> None:
+        self.paints.append(bytes(buf))
+        self.events.append(("paint", self.visible))
+
+    def move_to(self, x, y) -> None:
+        self.x, self.y = x, y
+        self.moved.append((x, y))
+
+    def set_topmost(self, topmost) -> None:
+        self.topmost = topmost
+
+    def show(self, activate=False) -> None:
+        self.visible = True
+        self.show_activate.append(activate)
+        self.events.append("show")
+
+    def hide(self) -> None:
+        self.visible = False
+        self.events.append("hide")
+
+    def set_timer(self, timer_id, ms) -> None:
+        self.timers[timer_id] = ms
+
+    def destroy(self) -> None:
+        self.destroyed = True
+        cb = self.kwargs.get("on_destroy")
+        if cb is not None:
+            cb()
+
+
+class FakeTray:
+    created = []
+
+    def __init__(self, hwnd, icon_path, tip) -> None:
+        self.hwnd = hwnd
+        self.icon_path = icon_path
+        self.tip = tip
+        self.tips = [tip]
+        self.removed = False
+        FakeTray.created.append(self)
+
+    def set_tip(self, tip) -> None:
+        self.tip = tip
+        self.tips.append(tip)
+
+    def remove(self) -> None:
+        self.removed = True
+
+
+class FakeWinMenu:
+    instances = []
+    next_result = None
+
+    def __init__(self) -> None:
+        self.items = []
+        self.children = []
+        self.destroyed = False
+        self.tracked = None
+        FakeWinMenu.instances.append(self)
+
+    def add_item(self, cmd_id, label, checked=False, enabled=True) -> None:
+        self.items.append(("item", cmd_id, label, checked, enabled))
+
+    def add_separator(self) -> None:
+        self.items.append(("sep",))
+
+    def add_submenu(self, label):
+        child = FakeWinMenu()
+        self.items.append(("sub", label, child))
+        self.children.append(child)
+        return child
+
+    def track(self, hwnd, x, y):
+        self.tracked = (hwnd, x, y)
+        return FakeWinMenu.next_result
+
+    def destroy(self) -> None:
+        self.destroyed = True
+
+
+class AppFlowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.config_dir = Path(self._tmp.name)
+        self.clock = [10000]
+        patches = [
+            patch.object(w32, "now_ms", side_effect=lambda: self.clock[0]),
+            patch.object(w32, "get_work_area", return_value=WORK),
+            patch.object(w32, "get_virtual_screen", return_value=VIRTUAL),
+            patch.object(w32, "PetWindow", FakeWindow),
+            patch.object(w32, "TrayIcon", FakeTray),
+            patch.object(w32, "WinMenu", FakeWinMenu),
+            patch.object(w32, "cursor_pos", return_value=(300, 400)),
+            patch.object(autostart, "is_enabled", return_value=False),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        FakeWindow.created = []
+        FakeTray.created = []
+        FakeWinMenu.instances = []
+        FakeWinMenu.next_result = None
+        self.catalog = actions_module.load_catalog(ASSETS)
+        self.bubbles = bubbles_module.load_bubbles(ASSETS)
+        self.app = app_module.XiaoboApp(
+            ROOT,
+            config_dir=self.config_dir,
+            rng=random.Random(7),
+            logger=logging.getLogger("xiaobo-test"),
+        )
+        self.window = self.app.window
+        self.tray = FakeTray.created[-1]
+
+    def _expected(self, pack_key, frame_index, bubble_text=None):
+        pack = self.app.cache.get(pack_key)
+        strip = self.bubbles.get(bubble_text) if bubble_text else None
+        return _compose(pack.frame(frame_index), strip)
+
+    def test_01_startup_default_visible(self) -> None:
+        self.assertEqual(len(FakeWindow.created), 1)
+        kw = self.window.kwargs
+        self.assertEqual((kw["width"], kw["height"], kw["x"], kw["y"]), (236, 268, 1660, 764))
+        self.assertEqual(kw["title"], "Xiaobo")
+        self.assertEqual(self.window.timers, {app_module.TIMER_ID: 10})
+        self.assertTrue(self.window.visible)
+        self.assertEqual(self.window.show_activate, [False])
+        self.assertTrue(self.window.topmost)
+        self.assertEqual(self.tray.tip, texts.TRAY_TIP)
+        self.assertTrue(self.tray.icon_path.endswith("xiaobo.ico"))
+        self.assertEqual(len(self.window.paints), 1)
+        self.assertEqual(self.window.paints[-1], self._expected("idle", 0))
+        self.assertEqual(self.window.paints[-1][: render_module.BUBBLE_BYTES], ZERO_TOP)
+        self.assertTrue(self.app.controller.is_idle)
+        # 启动顺序：先把首帧提交给窗口，再显示窗口（显示时 bitmap 已就绪）
+        self.assertEqual(self.window.events, [("paint", False), "show"])
+
+    def test_02_idle_frames_advance(self) -> None:
+        pack = self.app.cache.get("idle")
+        t0 = self.clock[0]
+        self.clock[0] = t0 + pack.durations[0] - 1
+        self.app.tick(self.clock[0])
+        self.assertEqual(self.app.frame_index, 0)
+        self.clock[0] = t0 + pack.durations[0]
+        self.app.tick(self.clock[0])
+        self.assertEqual(self.app.frame_index, 1)
+        self.assertEqual(self.window.paints[-1], self._expected("idle", 1))
+        self.clock[0] = t0 + pack.total_ms
+        self.app.tick(self.clock[0])
+        self.assertEqual(self.app.frame_index, 0)
+
+    def test_03_random_action_flow_and_return_to_idle(self) -> None:
+        due = self.app.controller.next_random_at
+        self.assertGreaterEqual(due - 10000, 8000)
+        self.assertLessEqual(due - 10000, 20000)
+        self.app.tick(due - 1)
+        self.assertTrue(self.app.controller.is_idle)
+        self.assertEqual(self.app.pack.key, "idle")
+        paints = len(self.window.paints)
+        self.clock[0] = due
+        self.app.tick(due)
+        action = self.app.controller.current
+        self.assertFalse(action.is_idle)
+        self.assertEqual(self.app.pack.key, action.key)
+        self.assertEqual(self.app.action_bubble, action.bubble)
+        self.assertEqual(self.app.frame_index, 0)
+        self.assertEqual(self.window.paints[-1], self._expected(action.key, 0, action.bubble))
+        self.assertEqual(len(self.window.paints), paints + 1)
+        pack = self.app.cache.get(action.key)
+        # 动作中间按帧时长推进
+        self.clock[0] = due + pack.durations[0]
+        self.app.tick(self.clock[0])
+        self.assertEqual(self.app.frame_index, 1)
+        self.assertEqual(self.window.paints[-1], self._expected(action.key, 1, action.bubble))
+        # 播放完最后一帧 → 自动回到端坐并清气泡
+        self.clock[0] = due + pack.total_ms - 1
+        self.app.tick(self.clock[0])
+        self.assertFalse(self.app.controller.is_idle)
+        self.assertEqual(self.app.frame_index, pack.count - 1)
+        self.clock[0] = due + pack.total_ms
+        self.app.tick(self.clock[0])
+        self.assertTrue(self.app.controller.is_idle)
+        self.assertEqual(self.app.pack.key, "idle")
+        self.assertEqual(self.app.frame_index, 0)
+        self.assertEqual(self.app.action_bubble, "")
+        self.assertEqual(self.window.paints[-1], self._expected("idle", 0))
+        self.assertEqual(self.window.paints[-1][: render_module.BUBBLE_BYTES], ZERO_TOP)
+        self.assertGreaterEqual(self.app.controller.next_random_at - self.clock[0], 8000)
+
+    def test_04_many_random_cycles_cover_ambient_pool_no_repeat(self) -> None:
+        ambient = set(actions_module.AMBIENT_KEYS)
+        seen = {}
+        prev = None
+        for _ in range(250):
+            due = self.app.controller.next_random_at
+            self.clock[0] = due
+            self.app.tick(due)
+            action = self.app.controller.current
+            self.assertFalse(action.is_idle)
+            self.assertIn(action.key, ambient)
+            self.assertNotEqual(action.key, prev)
+            seen[action.key] = seen.get(action.key, 0) + 1
+            prev = action.key
+            self.assertEqual(self.window.paints[-1], self._expected(action.key, 0, action.bubble))
+            pack = self.app.cache.get(action.key)
+            end = due + pack.total_ms
+            self.clock[0] = end
+            self.app.tick(end)
+            self.assertTrue(self.app.controller.is_idle)
+        self.assertEqual(set(seen), ambient)
+
+    def test_05_manual_trigger_every_action(self) -> None:
+        for index, action in enumerate(self.catalog):
+            now = self.clock[0] + 100
+            self.clock[0] = now
+            self.app.handle_command(menu_module.action_command_id(index), now)
+            self.assertEqual(self.app.controller.current.key, action.key)
+            if action.is_idle:
+                self.assertTrue(self.app.controller.is_idle)
+                self.assertEqual(self.app.action_bubble, "")
+                self.assertEqual(self.app.flash_text, texts.FLASH_IDLE)
+                self.assertEqual(self.window.paints[-1], self._expected("idle", 0, texts.FLASH_IDLE))
+                # 提示气泡 1.6 秒后消失
+                self.clock[0] = now + 1600
+                self.app.tick(self.clock[0])
+                self.assertEqual(self.app.flash_text, "")
+                self.assertEqual(self.window.paints[-1][: render_module.BUBBLE_BYTES], ZERO_TOP)
+            else:
+                self.assertFalse(self.app.controller.is_idle)
+                self.assertEqual(self.app.pack.key, action.key)
+                self.assertEqual(self.app.action_bubble, action.bubble)
+                self.assertEqual(self.app.flash_text, "")
+                self.assertEqual(self.app.frame_index, 0)
+                self.assertEqual(self.window.paints[-1], self._expected(action.key, 0, action.bubble))
+                # 动作结束自动回端坐
+                pack = self.app.cache.get(action.key)
+                self.clock[0] = now + pack.total_ms
+                self.app.tick(self.clock[0])
+                self.assertTrue(self.app.controller.is_idle)
+                self.assertEqual(self.app.action_bubble, "")
+
+    def test_06_click_plays_different_random(self) -> None:
+        self.app.handle_command(menu_module.action_command_id(1), self.clock[0])  # meow
+        self.assertEqual(self.app.controller.current.key, "meow")
+        self.clock[0] += 200
+        self.app.on_click()
+        first = self.app.controller.current.key
+        self.assertNotEqual(first, "meow")
+        self.assertNotEqual(first, "idle")
+        self.assertIn(first, actions_module.AMBIENT_KEYS)
+        self.app.on_click()
+        second = self.app.controller.current.key
+        self.assertNotEqual(second, first)
+        self.assertIn(second, actions_module.AMBIENT_KEYS)
+        self.assertFalse(self.app.controller.is_idle)
+
+    def test_07_drag_persists_position_and_clamps(self) -> None:
+        self.app.on_drag_move(900, 500)
+        self.assertEqual((self.window.x, self.window.y), (900, 500))
+        self.app.on_drag_end(900, 500)
+        saved = json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual((saved["x"], saved["y"], saved["always_on_top"]), (900, 500, True))
+        self.app.on_drag_move(-500, 5000)
+        self.assertEqual((self.window.x, self.window.y), (-172, 1032))
+
+    def test_08_reset_topmost_about(self) -> None:
+        now = self.clock[0]
+        self.app.on_drag_move(900, 500)
+        self.app.on_drag_end(900, 500)
+        self.app.handle_command(menu_module.CMD_RESET, now)
+        self.assertEqual((self.window.x, self.window.y), (1660, 764))
+        self.assertEqual(self.app.flash_text, texts.FLASH_RESET)
+        self.assertEqual(self.window.paints[-1][: render_module.BUBBLE_BYTES], self.bubbles[texts.FLASH_RESET])
+        saved = json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual((saved["x"], saved["y"]), (1660, 764))
+
+        self.app.handle_command(menu_module.CMD_TOPMOST, now)
+        self.assertFalse(self.window.topmost)
+        self.assertEqual(self.app.flash_text, texts.FLASH_TOPMOST_OFF)
+        saved = json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
+        self.assertFalse(saved["always_on_top"])
+        self.app.handle_command(menu_module.CMD_TOPMOST, now)
+        self.assertTrue(self.window.topmost)
+        self.assertEqual(self.app.flash_text, texts.FLASH_TOPMOST_ON)
+
+        self.app.handle_command(menu_module.CMD_ABOUT, now)
+        self.assertEqual(self.app.flash_text, texts.FLASH_ABOUT)
+        self.clock[0] = now + 3200
+        self.app.tick(self.clock[0])
+        self.assertEqual(self.app.flash_text, "")
+
+    def test_09_autostart_toggle(self) -> None:
+        now = self.clock[0]
+        with patch.object(autostart, "set_enabled", MagicMock(return_value=True)) as setter:
+            with patch.object(autostart, "is_enabled", return_value=False):
+                self.app.handle_command(menu_module.CMD_AUTOSTART, now)
+            setter.assert_called_once_with(True, ROOT)
+            self.assertEqual(self.app.flash_text, texts.FLASH_AUTOSTART_ON)
+            with patch.object(autostart, "is_enabled", return_value=True):
+                self.app.handle_command(menu_module.CMD_AUTOSTART, now)
+            setter.assert_called_with(False, ROOT)
+            self.assertEqual(self.app.flash_text, texts.FLASH_AUTOSTART_OFF)
+        with patch.object(autostart, "set_enabled", MagicMock(return_value=False)):
+            self.app.handle_command(menu_module.CMD_AUTOSTART, now)
+        self.assertEqual(self.app.flash_text, texts.FLASH_AUTOSTART_FAIL)
+
+    def test_10_hide_and_show_via_tray(self) -> None:
+        now = self.clock[0]
+        self.app.handle_command(menu_module.action_command_id(2), now)  # 招手
+        self.assertFalse(self.app.controller.is_idle)
+        self.app.handle_command(menu_module.CMD_HIDE, now)
+        self.assertFalse(self.app.visible)
+        self.assertFalse(self.window.visible)
+        self.assertEqual(self.tray.tip, texts.TRAY_TIP_HIDDEN)
+        self.assertTrue(self.app.controller.is_idle)
+        self.assertEqual(self.app.action_bubble, "")
+        paints = len(self.window.paints)
+        self.clock[0] = now + 20000
+        self.app.tick(self.clock[0])
+        self.assertEqual(len(self.window.paints), paints)  # 隐藏期间不绘制、不触发随机动作
+        self.assertTrue(self.app.controller.is_idle)
+
+        self.app.on_tray_click()
+        self.assertTrue(self.app.visible)
+        self.assertTrue(self.window.visible)
+        self.assertEqual(self.tray.tip, texts.TRAY_TIP)
+        self.assertEqual(self.window.paints[-1], self._expected("idle", 0))
+        self.assertGreaterEqual(self.app.controller.next_random_at - self.clock[0], 8000)
+        # 重新显示同样是「先画首帧再显示」，不会闪出隐藏前的旧画面
+        last_show = len(self.window.events) - 1 - self.window.events[::-1].index("show")
+        self.assertEqual(self.window.events[last_show - 1], ("paint", False))
+
+    def test_11_trigger_while_hidden_reopens_window(self) -> None:
+        now = self.clock[0]
+        self.app.handle_command(menu_module.CMD_HIDE, now)
+        self.assertFalse(self.app.visible)
+        now2 = now + 500
+        self.clock[0] = now2
+        self.app.handle_command(menu_module.action_command_id(10), now2)  # 打盹（index 10 = num 11）
+        self.assertTrue(self.app.visible)
+        self.assertTrue(self.window.visible)
+        self.assertEqual(self.tray.tip, texts.TRAY_TIP)
+        self.assertEqual(self.app.controller.current.key, self.catalog.actions[10].key)
+        self.assertEqual(self.app.action_bubble, self.catalog.actions[10].bubble)
+
+    def _last_root_menu(self):
+        roots = [m for m in FakeWinMenu.instances if m.tracked is not None]
+        self.assertTrue(roots, "应弹出过菜单")
+        return roots[-1]
+
+    def test_12_right_click_menu_and_dispatch(self) -> None:
+        FakeWinMenu.next_result = menu_module.action_command_id(self.catalog.index_of("head-tilt"))
+        self.app.on_right_click()
+        menu = self._last_root_menu()
+        self.assertTrue(menu.destroyed)
+        self.assertEqual(menu.tracked, (self.window.hwnd, 300, 400))
+        # 顶层菜单：随机 / 分隔 / 手动子菜单 / ...
+        kinds = [it[0] for it in menu.items]
+        self.assertEqual(kinds[0], "item")
+        sub = [it for it in menu.items if it[0] == "sub"][0]
+        self.assertIn("手动触发动作", sub[1])
+        child_items = [it for it in sub[2].items if it[0] == "item"]
+        self.assertEqual(len(child_items), 24)
+        self.assertEqual(child_items[0][2], "01 端坐（待机）")
+        self.assertEqual(self.app.controller.current.key, "head-tilt")
+        self.assertEqual(self.app.action_bubble, self.catalog.get("head-tilt").bubble)
+
+    def test_13_tray_menu_and_toggle(self) -> None:
+        FakeWinMenu.next_result = menu_module.CMD_TOGGLE
+        self.app.on_tray_menu()
+        menu = self._last_root_menu()
+        flat = [it for it in menu.items if it[0] == "item"]
+        self.assertEqual(flat[0][1], menu_module.CMD_TOGGLE)
+        self.assertEqual(flat[0][2], "隐藏小波")
+        self.assertFalse(self.app.visible)
+        FakeWinMenu.next_result = menu_module.CMD_TOGGLE
+        self.app.on_tray_menu()
+        self.assertEqual([it for it in self._last_root_menu().items if it[0] == "item"][0][2], "显示小波")
+        self.assertTrue(self.app.visible)
+        # 取消菜单（返回 None）不产生任何操作
+        paints = len(self.window.paints)
+        FakeWinMenu.next_result = None
+        self.app.on_right_click()
+        self.assertEqual(len(self.window.paints), paints)
+
+    def test_14_exit_removes_tray_and_destroys_window(self) -> None:
+        self.app.handle_command(menu_module.CMD_EXIT, self.clock[0])
+        self.assertTrue(self.window.destroyed)
+        self.assertTrue(self.tray.removed)
+        self.assertIsNone(self.app.tray)
+
+    def test_15_saved_config_restored_on_start(self) -> None:
+        self.config_dir.joinpath("config.json").write_text(
+            json.dumps({"x": 220, "y": 160, "always_on_top": False}), encoding="utf-8"
+        )
+        app2 = app_module.XiaoboApp(
+            ROOT, config_dir=self.config_dir, rng=random.Random(8), logger=logging.getLogger("xiaobo-test")
+        )
+        w2 = app2.window
+        self.assertEqual((w2.x, w2.y), (220, 160))
+        self.assertFalse(w2.topmost)
+        self.assertEqual(len(FakeWindow.created), 2)
+        self.assertEqual(w2.paints[0], _compose(app2.cache.get("idle").frame(0)))
+        self.assertEqual(FakeTray.created[-1].tip, texts.TRAY_TIP)
+
+    def test_16_state_stays_consistent_while_pack_loads(self) -> None:
+        # 手动切到一个尚未缓存的帧包时，加载期间状态机与画面必须仍是上一个动作
+        app = self.app
+        original_get = app.cache.get
+        target = "chase-tail"
+        seen = {}
+
+        def slow_get(key):
+            if key == target:
+                seen["key"] = app.controller.current.key
+                seen["pack"] = app.pack.key
+                seen["index"] = app.frame_index
+            return original_get(key)
+
+        with patch.object(app.cache, "get", side_effect=slow_get):
+            index = app.catalog.index_of(target)
+            app.handle_command(menu_module.action_command_id(index), self.clock[0] + 100)
+        self.assertEqual(seen["key"], "idle")
+        self.assertEqual(seen["pack"], "idle")
+        self.assertEqual(seen["index"], 0)
+        self.assertEqual(app.controller.current.key, target)
+        self.assertEqual(app.pack.key, target)
+        self.assertEqual(app.frame_index, 0)
+        self.assertEqual(app.action_bubble, app.catalog.get(target).bubble)
+        self.assertEqual(
+            self.window.paints[-1],
+            self._expected(target, 0, app.catalog.get(target).bubble),
+        )
+
+    def test_17_random_tick_stays_consistent_while_pack_loads(self) -> None:
+        # 待机到点自动随机时，加载新帧包期间状态与画面也必须仍是端坐
+        app = self.app
+        target = "airplane-ears"
+        original_get = app.cache.get
+        seen = {}
+        paints_before = len(self.window.paints)
+
+        def slow_get(key):
+            if key == target:
+                seen["key"] = app.controller.current.key
+                seen["pack"] = app.pack.key
+                seen["paints"] = len(self.window.paints)
+            return original_get(key)
+
+        due = app.controller.next_random_at
+        self.clock[0] = due
+        with patch.object(app.controller, "pick_random", return_value=app.catalog.get(target)):
+            with patch.object(app.cache, "get", side_effect=slow_get):
+                app.tick(due)
+        self.assertEqual(seen, {"key": "idle", "pack": "idle", "paints": paints_before})
+        self.assertEqual(app.controller.current.key, target)
+        self.assertEqual(app.pack.key, target)
+        self.assertEqual(app.frame_index, 0)
+        self.assertEqual(
+            self.window.paints[-1],
+            self._expected(target, 0, app.catalog.get(target).bubble),
+        )
+        self.assertEqual(len(self.window.paints), paints_before + 1)
+
+    def test_18_click_random_stays_consistent_while_pack_loads(self) -> None:
+        # 左键随机切到未缓存动作时，加载期间保持上一个动作，加载完只绘制一次
+        app = self.app
+        app.trigger("meow", self.clock[0] + 100)
+        self.assertEqual(app.controller.current.key, "meow")
+        target = "loaf-rest"
+        original_get = app.cache.get
+        seen = {}
+        paints_before = len(self.window.paints)
+        self.clock[0] += 500
+
+        def slow_get(key):
+            if key == target:
+                seen["key"] = app.controller.current.key
+                seen["pack"] = app.pack.key
+                seen["paints"] = len(self.window.paints)
+            return original_get(key)
+
+        with patch.object(app.controller, "pick_random", return_value=app.catalog.get(target)):
+            with patch.object(app.cache, "get", side_effect=slow_get):
+                app.on_click()
+        self.assertEqual(seen, {"key": "meow", "pack": "meow", "paints": paints_before})
+        self.assertEqual(app.controller.current.key, target)
+        self.assertEqual(app.pack.key, target)
+        self.assertEqual(
+            self.window.paints[-1],
+            self._expected(target, 0, app.catalog.get(target).bubble),
+        )
+        self.assertEqual(len(self.window.paints), paints_before + 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

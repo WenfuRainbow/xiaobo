@@ -1,0 +1,332 @@
+[
+  {
+    "key": "idle",
+    "num": 1,
+    "file": "frames/idle.xbf",
+    "label": "端坐",
+    "bubble": "",
+    "aliases": [
+      "待机",
+      "坐下",
+      "idle"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "meow",
+    "num": 2,
+    "file": "frames/meow.xbf",
+    "label": "喵喵叫",
+    "bubble": "喵~",
+    "aliases": [
+      "喵",
+      "叫",
+      "meow"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "paw-wave",
+    "num": 3,
+    "file": "frames/paw-wave.xbf",
+    "label": "招手",
+    "bubble": "你好呀！",
+    "aliases": [
+      "挥手",
+      "打招呼",
+      "wave"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "stretch",
+    "num": 4,
+    "file": "frames/stretch.xbf",
+    "label": "伸懒腰",
+    "bubble": "伸个懒腰~",
+    "aliases": [
+      "懒腰",
+      "stretch"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "wash-face",
+    "num": 5,
+    "file": "frames/wash-face.xbf",
+    "label": "洗脸",
+    "bubble": "洗洗脸…",
+    "aliases": [
+      "洗把脸",
+      "wash"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "head-tilt",
+    "num": 6,
+    "file": "frames/head-tilt.xbf",
+    "label": "歪头",
+    "bubble": "嗯？",
+    "aliases": [
+      "歪脑袋",
+      "tilt"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "kneading",
+    "num": 7,
+    "file": "frames/kneading.xbf",
+    "label": "踩奶",
+    "bubble": "踩奶中~",
+    "aliases": [
+      "踩踩",
+      "knead"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "roll-over",
+    "num": 8,
+    "file": "frames/roll-over.xbf",
+    "label": "打滚",
+    "bubble": "打个滚儿~",
+    "aliases": [
+      "滚",
+      "roll"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "pounce-play",
+    "num": 9,
+    "file": "frames/pounce-play.xbf",
+    "label": "扑玩",
+    "bubble": "扑！",
+    "aliases": [
+      "扑",
+      "扑过去",
+      "pounce"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "yawn",
+    "num": 10,
+    "file": "frames/yawn.xbf",
+    "label": "打哈欠",
+    "bubble": "哈啊…困了",
+    "aliases": [
+      "哈欠",
+      "yawn"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "sleep-wake",
+    "num": 11,
+    "file": "frames/sleep-wake.xbf",
+    "label": "打盹",
+    "bubble": "Zzz…",
+    "aliases": [
+      "睡",
+      "睡觉",
+      "打瞌睡",
+      "sleep"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "shake-head",
+    "num": 12,
+    "file": "frames/shake-head.xbf",
+    "label": "摇头",
+    "bubble": "甩甩头~",
+    "aliases": [
+      "甩头",
+      "shake"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "making",
+    "num": 13,
+    "file": "frames/making.xbf",
+    "label": "捣鼓东西",
+    "bubble": "捣鼓点东西…",
+    "aliases": [
+      "做事",
+      "捣鼓",
+      "making"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "milestone",
+    "num": 14,
+    "file": "frames/milestone.xbf",
+    "label": "小成就",
+    "bubble": "完成一件！",
+    "aliases": [
+      "成就",
+      "完成",
+      "milestone"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "waking",
+    "num": 15,
+    "file": "frames/waking.xbf",
+    "label": "醒来",
+    "bubble": "睡醒啦~",
+    "aliases": [
+      "起床",
+      "睡醒",
+      "wake"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "working",
+    "num": 16,
+    "file": "frames/working.xbf",
+    "label": "忙一会儿",
+    "bubble": "忙一会儿…",
+    "aliases": [
+      "工作",
+      "忙",
+      "work"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "connecting",
+    "num": 17,
+    "file": "frames/connecting.xbf",
+    "label": "在线",
+    "bubble": "在线中~",
+    "aliases": [
+      "连接",
+      "上线",
+      "connect"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "waiting",
+    "num": 18,
+    "file": "frames/waiting.xbf",
+    "label": "等你一下",
+    "bubble": "等你一下~",
+    "aliases": [
+      "等待",
+      "等",
+      "wait"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "scratch-ear",
+    "num": 19,
+    "file": "frames/scratch-ear.xbf",
+    "label": "抓耳朵",
+    "bubble": "抓抓耳朵~",
+    "aliases": [
+      "抓耳",
+      "挠耳朵",
+      "scratch"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "sniff-camera",
+    "num": 20,
+    "file": "frames/sniff-camera.xbf",
+    "label": "凑近闻镜头",
+    "bubble": "凑近闻闻…",
+    "aliases": [
+      "闻闻",
+      "嗅",
+      "sniff"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "reach-paw",
+    "num": 21,
+    "file": "frames/reach-paw.xbf",
+    "label": "伸爪够镜头",
+    "bubble": "伸爪够一下~",
+    "aliases": [
+      "伸爪",
+      "够",
+      "reach"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "chase-tail",
+    "num": 22,
+    "file": "frames/chase-tail.xbf",
+    "label": "追尾巴",
+    "bubble": "追尾巴！",
+    "aliases": [
+      "追尾",
+      "尾巴",
+      "chase"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "loaf-rest",
+    "num": 23,
+    "file": "frames/loaf-rest.xbf",
+    "label": "趴下休息",
+    "bubble": "趴一会儿…",
+    "aliases": [
+      "趴下",
+      "休息",
+      "loaf"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "airplane-ears",
+    "num": 24,
+    "file": "frames/airplane-ears.xbf",
+    "label": "飞机耳",
+    "bubble": "飞机耳！",
+    "aliases": [
+      "飞机耳",
+      "耳朵",
+      "airplane"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  }
+]
