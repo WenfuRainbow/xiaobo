@@ -1,11 +1,19 @@
 #!/usr/bin/env pythonw
-"""小波桌宠启动入口：双击或放入「启动」文件夹运行，不打开控制台窗口。"""
+"""小波桌宠启动入口：双击运行、打包成 exe 后运行，都不打开控制台窗口。"""
 
 import sys
 import traceback
 from pathlib import Path
 
-APP_DIR = Path(__file__).resolve().parent
+
+def _resource_dir() -> Path:
+    """资源根目录：源码运行时是脚本所在目录，PyInstaller 打包后是解包临时目录。"""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)
+    return Path(__file__).resolve().parent
+
+
+APP_DIR = _resource_dir()
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
@@ -28,7 +36,30 @@ def _report_fatal_error() -> None:
         pass
 
 
+def _self_check() -> int:
+    """打包后的冒烟检查：确认动作目录、气泡和帧包都能从资源目录读取。"""
+    try:
+        from xiaobo.actions import EXPECTED_ACTION_COUNT, load_catalog
+        from xiaobo.bubbles import load_bubbles
+        from xiaobo.frames import load_pack
+
+        assets = APP_DIR / "assets"
+        catalog = load_catalog(assets)
+        bubbles = load_bubbles(assets)
+        if len(catalog) != EXPECTED_ACTION_COUNT or not bubbles:
+            return 1
+        for action in catalog:
+            if not (assets / action.file).exists():
+                return 1
+        load_pack(assets / catalog.idle.file, catalog.idle.key)
+        return 0
+    except Exception:
+        return 1
+
+
 def main() -> int:
+    if "--check" in sys.argv[1:]:
+        return _self_check()
     from xiaobo.app import main as run_app
 
     return run_app(APP_DIR)

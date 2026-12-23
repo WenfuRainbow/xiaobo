@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 对象 | 独立 Windows 桌面宠物「小波」 |
-| 运行环境 | Windows 10/11 + Python 3（运行时只用标准库） |
+| 运行环境 | Windows 10/11；源码运行需 Python 3（运行时只用标准库），打包后的 exe 无需安装 Python |
 | 程序目录 | `D:\xiaobo\xiaobo-pet\` |
 | 与 OpenCode 的关系 | 无。不安装插件、不订阅任何应用状态或事件 |
 
@@ -81,7 +81,9 @@
 
 ## 启动与设置
 
-**启动命令**（任选一种）：
+**直接使用 exe**：双击 `D:\xiaobo\xiaobo-pet\dist\XiaoboPet.exe` 即可，无需安装 Python，整个程序只有一个 exe 文件；可以把这个 exe 复制到任意目录或发给别人使用。首次启动会先把内置资源解压到系统临时目录（约 2 秒）。
+
+**启动命令**（源码运行，任选一种）：
 
 ```powershell
 pythonw D:\xiaobo\xiaobo-pet\xiaobo_pet.pyw
@@ -139,11 +141,13 @@ D:\xiaobo\xiaobo-pet\
 │  ├─ bubbles.bin          33 条预渲染气泡
 │  ├─ actions.json         动作目录
 │  └─ xiaobo.ico           托盘/快捷方式图标
-├─ tools\                  构建脚本（需要 Pillow、numpy，可选 Node）
-│  ├─ extract_frames.mjs   用无头 Chrome 从 mp4 抽 96 帧 PNG
-│  └─ build_assets.py      PNG → 帧包/气泡/图标
-├─ tests\test_xiaobo.py    50 个离线测试
-└─ docs\preview-sheet.png  24 个动作的预览拼图
+├─ tools\                  构建脚本
+│  ├─ extract_frames.mjs   用无头 Chrome 从 mp4 抽 96 帧 PNG（需要 Node）
+│  ├─ build_assets.py      PNG → 帧包/气泡/图标（需要 Pillow、numpy）
+│  └─ build_exe.ps1        打包单文件 exe（需要 PyInstaller）
+├─ tests\test_xiaobo.py    52 个离线测试
+├─ docs\preview-sheet.png  24 个动作的预览拼图
+└─ dist\XiaoboPet.exe      打包好的单文件可执行程序（构建产物）
 ```
 
 ## 重新构建资源
@@ -162,7 +166,16 @@ D:\xiaobo\xiaobo-pet\
 python -m unittest discover -s D:\xiaobo\xiaobo-pet\tests -p "test_*.py"
 ```
 
-离线测试覆盖：资源完整性（帧包、气泡、图标、预乘关系）、脚爪区域不被抠成透明洞（5 个曾出问题的动作帧）、帧包计时、LRU 缓存、整窗合成布局、随机规则（只从 11 个挂机动作里抽，12 个手动专属动作不会被自动触发）、安静模式（端坐 / 忙一会儿 / 打盹 / 趴下休息可一直循环、不随机、手动播完回到持续动作、不持久化）、24 个动作全部可手动触发、开机自启编码与中文快捷方式改名、配置容错、菜单结构、自启脚本转义、用假窗口/假托盘驱动的完整交互流程、显示顺序（先画后显示），以及「加载新帧包期间状态与画面保持不变」（手动触发、自动随机、左键随机三条路径）。
+离线测试覆盖：资源完整性（帧包、气泡、图标、预乘关系）、脚爪区域不被抠成透明洞（5 个曾出问题的动作帧）、帧包计时与帧段循环、LRU 缓存、整窗合成布局、随机规则（只从 11 个挂机动作里抽，12 个手动专属动作不会被自动触发）、安静模式（端坐 / 忙一会儿 / 打盹 / 趴下休息可一直循环、不随机、手动播完回到持续动作、不持久化）、24 个动作全部可手动触发、开机自启编码、中文快捷方式改名与 exe 自启、配置容错、菜单结构、自启脚本转义、用假窗口/假托盘驱动的完整交互流程、显示顺序（先画后显示），以及「加载新帧包期间状态与画面保持不变」（手动触发、自动随机、左键随机三条路径）。
+
+## 打包 exe
+
+```powershell
+python -m pip install pyinstaller
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\xiaobo\xiaobo-pet\tools\build_exe.ps1
+```
+
+输出 `D:\xiaobo\xiaobo-pet\dist\XiaoboPet.exe`（约 162 MB，内含 24 个动作帧包与 Python 运行时）。打包后可执行 `XiaoboPet.exe --check` 自检（返回码 0 表示资源读取正常）。
 
 ## 已知限制与改进方向
 
@@ -184,4 +197,5 @@ python -m unittest discover -s D:\xiaobo\xiaobo-pet\tests -p "test_*.py"
 - 切换一致性：`XiaoboApp.trigger` / `trigger_random` / `tick` 先 `cache.get()` 加载帧包，再更新 `Controller` 状态（`Controller.trigger_random` 支持传入预选动作，避免重复抽取随机数），最后 `_paint` 一次提交整窗位图。
 - 挂机动作池：`xiaobo/actions.py` 的 `AMBIENT_KEYS`（11 个，按编号升序）；`ActionCatalog.random_pool` 只返回这些动作，`manual_only_pool` 返回其余 12 个手动专属动作；`Controller.IDLE_MIN_MS = 8000`、`IDLE_MAX_MS = 20000`。
 - 安静模式：状态保存在 `Controller.quiet_mode` / `quiet_key` / `quiet_looping`（不写入 `config.json`，重启为关闭）；可选持续动作与循环帧范围在 `xiaobo/actions.py` 的 `QUIET_ACTIONS` / `QUIET_LOOP_RANGES`（端坐 0..95、忙一会儿 45..53、打盹 55..55、趴下休息 55..55，闭区间；后两个为单帧静止，避免短循环放大眼周细微抖动）。`FramePack.frame_index(elapsed, loop=True, start, end)` 只循环该段；`XiaoboApp.set_quiet_action` 先加载帧包再调用 `Controller.set_quiet`，`tick()` 用 `Controller.is_looping` 决定循环还是播完；手动动作在安静模式下只播一次，`Controller.finish_action` 回到持续动作。`Controller.due_random` 在安静模式下返回 `None`。
-- 开机自启（`xiaobo/autostart.py`）：Windows PowerShell 5.1 的 `-Command` 按系统 ANSI 代码页解析，中文路径会变 `????`；同时 `WScript.Shell.Save()` 在非中文代码页下无法保存中文文件名。因此脚本改用 `-EncodedCommand`（UTF-16LE Base64）传入，并先创建 ASCII 临时名快捷方式，再用 Python 改名为「小波桌宠.lnk」。
+- 开机自启（`xiaobo/autostart.py`）：Windows PowerShell 5.1 的 `-Command` 按系统 ANSI 代码页解析，中文路径会变 `????`；同时 `WScript.Shell.Save()` 在非中文代码页下无法保存中文文件名。因此脚本改用 `-EncodedCommand`（UTF-16LE Base64）传入，并先创建 ASCII 临时名快捷方式，再用 Python 改名为「小波桌宠.lnk」。打包为 exe 运行（`sys.frozen`）时，自启快捷方式直接指向 `XiaoboPet.exe`（无脚本参数、图标用 exe 自身、工作目录为 exe 所在目录）。
+- 打包 exe：`xiaobo_pet.pyw` 在 `sys.frozen` 时用 `sys._MEIPASS` 作为资源根目录；`tools/build_exe.ps1` 用 PyInstaller `--onefile --windowed --add-data assets;assets` 打包，入口支持 `--check` 自检模式（只校验目录、气泡和 idle 帧包，不创建窗口）。

@@ -537,6 +537,43 @@ class AutostartTests(unittest.TestCase):
         exe = Path(autostart.launcher_exe())
         self.assertTrue(exe.name.lower() == "pythonw.exe" or not exe.is_absolute())
 
+    def test_frozen_shortcut_targets_exe_directly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            final = Path(tmp) / autostart.SHORTCUT_NAME
+            tmp_lnk = final.with_name("xiaobo_pet_%d.lnk" % os.getpid())
+            seen = {}
+            fake_exe = Path(r"C:\Apps\XiaoboPet\XiaoboPet.exe")
+
+            def fake_run(script):
+                seen["script"] = script
+                tmp_lnk.write_bytes(b"lnk")
+                return True
+
+            with patch.object(autostart, "shortcut_path", return_value=final):
+                with patch.object(autostart, "_run_powershell", side_effect=fake_run):
+                    with patch.object(autostart.sys, "frozen", True, create=True):
+                        with patch.object(autostart.sys, "executable", str(fake_exe)):
+                            self.assertEqual(autostart.launcher_exe(), str(fake_exe))
+                            self.assertTrue(autostart.set_enabled(True, ROOT))
+            script = seen["script"]
+            self.assertIn("$sc.TargetPath = 'C:\\Apps\\XiaoboPet\\XiaoboPet.exe'", script)
+            self.assertNotIn("$sc.Arguments", script)
+            self.assertIn("$sc.WorkingDirectory = 'C:\\Apps\\XiaoboPet'", script)
+            self.assertIn("$sc.IconLocation = 'C:\\Apps\\XiaoboPet\\XiaoboPet.exe,0'", script)
+            self.assertTrue(final.exists())
+
+    def test_create_script_without_script_argument(self) -> None:
+        script = autostart.build_create_script(
+            Path(r"C:\Startup\小波桌宠.lnk"),
+            r"C:\Apps\XiaoboPet\XiaoboPet.exe",
+            None,
+            Path(r"C:\Apps\XiaoboPet"),
+            Path(r"C:\Apps\XiaoboPet\XiaoboPet.exe"),
+        )
+        self.assertNotIn("$sc.Arguments", script)
+        self.assertIn("$sc.TargetPath = 'C:\\Apps\\XiaoboPet\\XiaoboPet.exe'", script)
+        self.assertTrue(script.endswith("$sc.Save()"))
+
 
 class FakeWindow:
     created = []
