@@ -125,12 +125,15 @@ class AssetTests(unittest.TestCase):
         for key, frame_idx, x0, x1, y0, y1, minimum in cases:
             if key not in packs:
                 packs[key] = frames_module.load_pack(ASSETS / "frames" / (key + ".xbf"), key)
-            frame = packs[key].frame(frame_idx)
+            pack = packs[key]
+            frame = pack.frame(frame_idx)
             alpha = frame[3::4]
+            dx = (pack.width - 236) // 2
+            dy = pack.height - 236
             opaque = 0
-            for y in range(y0, y1):
-                row = alpha[y * 236 : (y + 1) * 236]
-                opaque += sum(1 for a in row[x0:x1] if a > 128)
+            for y in range(y0 + dy, y1 + dy):
+                row = alpha[y * pack.width : (y + 1) * pack.width]
+                opaque += sum(1 for a in row[x0 + dx : x1 + dx] if a > 128)
             ratio = opaque / float((x1 - x0) * (y1 - y0))
             self.assertGreater(ratio, minimum, "%s 帧 %d 脚爪缺失" % (key, frame_idx))
 
@@ -175,6 +178,8 @@ class AssetTests(unittest.TestCase):
 
     def test_bubbles_cover_all_action_and_flash_texts(self) -> None:
         expected = {action.bubble for action in self.catalog if action.bubble}
+        for variants in texts.ACTION_BUBBLE_VARIANTS.values():
+            expected.update(v for v in variants if v)
         expected.update(getattr(texts, name) for name in dir(texts) if name.startswith("FLASH_"))
         self.assertEqual(set(self.bubbles), expected)
         for action in self.catalog:
@@ -603,9 +608,11 @@ class FakeWindow:
     def set_opacity(self, percent) -> None:
         self.opacity = percent
 
-    def set_scale(self, percent):
+    def set_scale(self, percent, dpi=96):
         self.scale = percent
-        self.width, self.height = config_module.scaled_size(percent)
+        eff = int(round(percent * dpi / 96.0))
+        self.width = max(1, int(round(render_module.WIDTH * eff / 100.0)))
+        self.height = max(1, int(round(render_module.HEIGHT * eff / 100.0)))
         return (self.width, self.height)
 
     def set_click_through(self, enabled) -> None:
@@ -723,6 +730,7 @@ class AppFlowTests(unittest.TestCase):
             patch.object(w32, "get_work_area", return_value=WORK),
             patch.object(w32, "get_monitor_work_area", return_value=VIRTUAL),
             patch.object(w32, "get_virtual_screen", return_value=VIRTUAL),
+            patch.object(w32, "get_dpi_for_window", return_value=96),
             patch.object(w32, "is_fullscreen_app_active", return_value=False),
             patch.object(w32, "PetWindow", FakeWindow),
             patch.object(w32, "TrayIcon", FakeTray),
@@ -816,6 +824,11 @@ class AppFlowTests(unittest.TestCase):
         self.assertEqual(self.app.frame_index, pack.count - 1)
         self.clock[0] = due + pack.total_ms
         self.app.tick(self.clock[0])
+        if action.key == "sleep-wake":
+            self.assertEqual(self.app.controller.current.key, "waking")
+            wpack = self.app.cache.get("waking")
+            self.clock[0] += wpack.total_ms
+            self.app.tick(self.clock[0])
         self.assertTrue(self.app.controller.is_idle)
         self.assertEqual(self.app.pack.key, "idle")
         self.assertEqual(self.app.frame_index, 0)
@@ -838,7 +851,9 @@ class AppFlowTests(unittest.TestCase):
             self.assertNotEqual(action.key, prev)
             seen[action.key] = seen.get(action.key, 0) + 1
             prev = action.key
-            self.assertEqual(self.window.paints[-1], self._expected(action.key, 0, action.bubble))
+            allowed_bubbles = texts.ACTION_BUBBLE_VARIANTS.get(action.key, (action.bubble,))
+            self.assertIn(self.app.action_bubble, allowed_bubbles)
+            self.assertEqual(self.window.paints[-1], self._expected(action.key, 0, self.app.action_bubble))
             pack = self.app.cache.get(action.key)
             end = due + pack.total_ms
             self.clock[0] = end
@@ -871,10 +886,11 @@ class AppFlowTests(unittest.TestCase):
             else:
                 self.assertFalse(self.app.controller.is_idle)
                 self.assertEqual(self.app.pack.key, action.key)
-                self.assertEqual(self.app.action_bubble, action.bubble)
+                allowed_bubbles = texts.ACTION_BUBBLE_VARIANTS.get(action.key, (action.bubble,))
+                self.assertIn(self.app.action_bubble, allowed_bubbles)
                 self.assertEqual(self.app.flash_text, "")
                 self.assertEqual(self.app.frame_index, 0)
-                self.assertEqual(self.window.paints[-1], self._expected(action.key, 0, action.bubble))
+                self.assertEqual(self.window.paints[-1], self._expected(action.key, 0, self.app.action_bubble))
                 # 动作结束自动回端坐（sleep-wake 先自然衔接 waking）
                 pack = self.app.cache.get(action.key)
                 self.clock[0] = now + pack.total_ms
@@ -1270,6 +1286,51 @@ class AppFlowTests(unittest.TestCase):
         self.assertFalse(self.app.visible)
         self.app.on_hotkey(w32.HOTKEY_TOGGLE_ID)
         self.assertTrue(self.app.visible)
+
+    def test_21_drag_loops_picked_up_and_lands_on_release(self) -> None:
+        t0 = self.clock[0]
+        self.app.on_drag_start()
+        self.assertEqual(self.app.controller.current.key, "picked-up")
+        # 长按拖拽超过 6 秒（远大于 4.032s），仍保持悬空循环绝不回端坐
+        self.clock[0] = t0 + 6500
+        self.app.tick(self.clock[0])
+        self.assertEqual(self.app.controller.current.key, "picked-up")
+        self.assertGreaterEqual(self.app.frame_index, app_module.DRAG_LOOP_RANGE[0])
+        self.assertLessEqual(self.app.frame_index, app_module.DRAG_LOOP_RANGE[1])
+        # 松手瞬间切换到 landed
+        self.app.on_drag_end(600, 400)
+        self.assertEqual(self.app.controller.current.key, "landed")
+
+    def test_22_settings_batch_apply_sound_and_dpi(self) -> None:
+        self.app.apply_settings(
+            {
+                "opacity": 50,
+                "scale": 125,
+                "frequency": "quiet",
+                "reminder_minutes": 45,
+                "quiet_key": "",
+                "show_bubbles": False,
+                "sound_enabled": True,
+                "night_mode_auto": False,
+                "always_on_top": False,
+                "auto_hide_fullscreen": False,
+                "click_through": True,
+            },
+            now=self.clock[0],
+        )
+        self.assertEqual(self.app.opacity, 50)
+        self.assertEqual(self.app.scale, 125)
+        self.assertEqual(self.app.frequency, "quiet")
+        self.assertEqual(self.app.reminder_minutes, 45)
+        self.assertFalse(self.app.show_bubbles)
+        self.assertTrue(self.app.sound_enabled)
+        self.assertFalse(self.app.night_mode_auto)
+        self.assertFalse(self.app.always_on_top)
+        self.assertTrue(self.app.click_through)
+        # 跨屏 DPI 变更自动重算窗口物理宽高
+        self.app.on_dpi_change(144)
+        self.assertEqual(self.app.dpi, 144)
+        self.assertGreater(self.window.width, render_module.WIDTH)
 
 
 if __name__ == "__main__":

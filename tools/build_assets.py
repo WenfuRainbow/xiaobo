@@ -508,6 +508,10 @@ def bubble_texts(catalog) -> List[str]:
     for action in catalog:
         if action.bubble and action.bubble not in seen:
             seen.append(action.bubble)
+    for variants in texts.ACTION_BUBBLE_VARIANTS.values():
+        for v in variants:
+            if v and v not in seen:
+                seen.append(v)
     for name in sorted(dir(texts)):
         if name.startswith("FLASH_"):
             value = getattr(texts, name)

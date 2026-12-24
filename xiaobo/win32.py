@@ -20,6 +20,10 @@ gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 try:
+    msimg32 = ctypes.WinDLL("msimg32", use_last_error=True)
+except OSError:
+    msimg32 = None
+try:
     wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
 except OSError:
     wtsapi32 = None
@@ -288,6 +292,77 @@ _StretchBlt = _proto(
     ctypes.c_int,
     wintypes.DWORD,
 )
+if msimg32 is not None:
+    try:
+        _AlphaBlend = _proto(
+            msimg32,
+            "AlphaBlend",
+            wintypes.BOOL,
+            HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            BLENDFUNCTION,
+        )
+    except AttributeError:
+        _AlphaBlend = None
+else:
+    _AlphaBlend = None
+_CreateSolidBrush = _proto(gdi32, "CreateSolidBrush", HGDIOBJ, wintypes.DWORD)
+_CreatePen = _proto(gdi32, "CreatePen", HGDIOBJ, ctypes.c_int, ctypes.c_int, wintypes.DWORD)
+_RoundRect = _proto(
+    gdi32,
+    "RoundRect",
+    wintypes.BOOL,
+    HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+)
+_CreateFontW = _proto(
+    gdi32,
+    "CreateFontW",
+    HGDIOBJ,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.LPCWSTR,
+)
+_SetBkMode = _proto(gdi32, "SetBkMode", ctypes.c_int, HDC, ctypes.c_int)
+_SetTextColor = _proto(gdi32, "SetTextColor", wintypes.DWORD, HDC, wintypes.DWORD)
+_DrawTextW = _proto(
+    user32,
+    "DrawTextW",
+    ctypes.c_int,
+    HDC,
+    wintypes.LPCWSTR,
+    ctypes.c_int,
+    ctypes.POINTER(RECT),
+    wintypes.UINT,
+)
+try:
+    _GetDpiForWindow = _proto(user32, "GetDpiForWindow", wintypes.UINT, wintypes.HWND)
+except AttributeError:
+    _GetDpiForWindow = None
 _UpdateLayeredWindow = _proto(
     user32,
     "UpdateLayeredWindow",
@@ -479,6 +554,74 @@ def enable_dpi_awareness() -> None:
         pass
 
 
+def get_dpi_for_window(hwnd: Optional[int]) -> int:
+    """获取窗口所在显示器的 DPI（默认 96）。"""
+    if hwnd and _GetDpiForWindow is not None:
+        try:
+            dpi = int(_GetDpiForWindow(hwnd))
+            if dpi >= 96:
+                return dpi
+        except Exception:  # noqa: BLE001
+            pass
+    return 96
+
+
+def render_dynamic_bubble(text: str, width: int = 236, height: int = 32) -> bytes:
+    """纯 Win32 GDI 运行时渲染 236×32 预乘 BGRA 气泡条（用于动态台词与提醒文案）。"""
+    screen_dc = _GetDC(None)
+    if not screen_dc:
+        return bytes(width * height * 4)
+    mem_dc = bitmap = old_bmp = None
+    brush = pen = font = None
+    try:
+        mem_dc, bitmap, old_bmp, bits = _create_dib(screen_dc, width, height)
+        total = width * height * 4
+        ctypes.memset(bits, 0, total)
+
+        # 用非零标记色绘制圆角胶囊（暖米白 #FFFBF2 -> BGR: 0x00F2FBFF）
+        brush = _CreateSolidBrush(0x00F2FBFF)
+        pen = _CreatePen(0, 1, 0x00AEC2D6)
+        old_b = _SelectObject(mem_dc, brush)
+        old_p = _SelectObject(mem_dc, pen)
+        _RoundRect(mem_dc, 6, 3, width - 6, height - 3, 24, 24)
+        _SelectObject(mem_dc, old_b)
+        _SelectObject(mem_dc, old_p)
+
+        font = _CreateFontW(-13, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI")
+        old_f = _SelectObject(mem_dc, font)
+        _SetBkMode(mem_dc, 1)  # TRANSPARENT
+        _SetTextColor(mem_dc, 0x00333B4A)
+        rect = RECT(10, 3, width - 10, height - 3)
+        # DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
+        _DrawTextW(mem_dc, text, -1, ctypes.byref(rect), 0x00000001 | 0x00000004 | 0x00000020 | 0x00008000)
+        _SelectObject(mem_dc, old_f)
+
+        raw = bytearray(ctypes.string_at(bits, total))
+        # GDI 绘制不会写 alpha 字节：凡是 RGB 非 0 的像素补 alpha=244 并预乘
+        for i in range(0, total, 4):
+            b, g, r = raw[i], raw[i + 1], raw[i + 2]
+            if b or g or r:
+                a = 244
+                raw[i] = (b * a + 127) // 255
+                raw[i + 1] = (g * a + 127) // 255
+                raw[i + 2] = (r * a + 127) // 255
+                raw[i + 3] = a
+        return bytes(raw)
+    except Exception:  # noqa: BLE001
+        return bytes(width * height * 4)
+    finally:
+        for obj in (font, pen, brush):
+            if obj:
+                _DeleteObject(obj)
+        if mem_dc:
+            if old_bmp:
+                _SelectObject(mem_dc, old_bmp)
+            _DeleteDC(mem_dc)
+        if bitmap:
+            _DeleteObject(bitmap)
+        _ReleaseDC(None, screen_dc)
+
+
 def get_work_area() -> Tuple[int, int, int, int]:
     """主屏工作区 (x, y, width, height)，已排除任务栏。"""
     rect = RECT()
@@ -596,6 +739,7 @@ class PetWindow:
         on_hover: Optional[Callable[[], None]] = None,
         on_hotkey: Optional[Callable[[int], None]] = None,
         on_display_change: Optional[Callable[[], None]] = None,
+        on_dpi_change: Optional[Callable[[int], None]] = None,
         on_taskbar_created: Optional[Callable[[], None]] = None,
         on_session_lock: Optional[Callable[[bool], None]] = None,
         on_pack_ready: Optional[Callable[[], None]] = None,
@@ -625,6 +769,7 @@ class PetWindow:
         self._on_hover = on_hover
         self._on_hotkey = on_hotkey
         self._on_display_change = on_display_change
+        self._on_dpi_change = on_dpi_change
         self._on_taskbar_created = on_taskbar_created
         self._on_session_lock = on_session_lock
         self._on_pack_ready = on_pack_ready
@@ -726,15 +871,15 @@ class PetWindow:
         p = max(10, min(100, int(percent)))
         self.opacity_alpha = max(25, min(255, int(round(255 * p / 100.0))))
 
-    def set_scale(self, percent: int) -> Tuple[int, int]:
-        p = int(percent)
-        if p == self.scale:
+    def set_scale(self, percent: int, dpi: int = 96) -> Tuple[int, int]:
+        eff = max(50, min(300, int(round(int(percent) * max(96, int(dpi)) / 96.0))))
+        if eff == self.scale:
             return (self.width, self.height)
-        self.scale = p
-        self.width = max(1, int(round(self.src_width * p / 100.0)))
-        self.height = max(1, int(round(self.src_height * p / 100.0)))
+        self.scale = eff
+        self.width = max(1, int(round(self.src_width * eff / 100.0)))
+        self.height = max(1, int(round(self.src_height * eff / 100.0)))
         self._release_scaled_gdi()
-        if p != 100 and self._screen_dc:
+        if eff != 100 and self._screen_dc:
             self._scaled_dc, self._scaled_bitmap, self._scaled_old_bitmap, self._scaled_bits = _create_dib(
                 self._screen_dc, self.width, self.height
             )
@@ -787,19 +932,35 @@ class PetWindow:
             ctypes.memmove(self._bits, buffer, expected)
 
         if self.scale != 100 and self._scaled_dc:
-            _StretchBlt(
-                self._scaled_dc,
-                0,
-                0,
-                self.width,
-                self.height,
-                self._mem_dc,
-                0,
-                0,
-                self.src_width,
-                self.src_height,
-                SRCCOPY,
-            )
+            ctypes.memset(self._scaled_bits, 0, self.width * self.height * 4)
+            if _AlphaBlend is not None:
+                _AlphaBlend(
+                    self._scaled_dc,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    self._mem_dc,
+                    0,
+                    0,
+                    self.src_width,
+                    self.src_height,
+                    BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA),
+                )
+            else:
+                _StretchBlt(
+                    self._scaled_dc,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    self._mem_dc,
+                    0,
+                    0,
+                    self.src_width,
+                    self.src_height,
+                    SRCCOPY,
+                )
             present_dc = self._scaled_dc
         else:
             present_dc = self._mem_dc
@@ -916,7 +1077,14 @@ class PetWindow:
             if self._on_hotkey is not None:
                 self._on_hotkey(wparam)
             return 0
-        if msg in (WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WM_DPICHANGED):
+        if msg == WM_DPICHANGED:
+            dpi = wparam & 0xFFFF
+            if self._on_dpi_change is not None and dpi >= 96:
+                self._on_dpi_change(dpi)
+            if self._on_display_change is not None:
+                self._on_display_change()
+            return 0
+        if msg in (WM_DISPLAYCHANGE, WM_SETTINGCHANGE):
             if self._on_display_change is not None:
                 self._on_display_change()
             return 0

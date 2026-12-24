@@ -1,8 +1,4 @@
-"""预渲染气泡条加载。
-
-气泡在构建时就用系统中文字体绘制并转成预乘 BGRA（236×32），运行时按文字直接取
-像素，不需要字体渲染，也能保证每帧合成没有抖动。
-"""
+"""预渲染气泡条加载 + 动态文案 GDI 气泡按需缓存。"""
 
 from __future__ import annotations
 
@@ -10,7 +6,7 @@ import base64
 import json
 import zlib
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 BUBBLE_WIDTH = 236
 BUBBLE_HEIGHT = 32
@@ -39,8 +35,20 @@ def load_bubbles(assets_dir: Path) -> Dict[str, bytes]:
     return result
 
 
-def get_strip(bubbles: Dict[str, bytes], text: Optional[str]) -> Optional[bytes]:
-    """按文字取气泡条；没有文字或未收录时返回 None（不显示气泡）。"""
+def get_strip(
+    bubbles: Dict[str, bytes],
+    text: Optional[str],
+    dynamic_renderer: Optional[Callable[[str], bytes]] = None,
+) -> Optional[bytes]:
+    """按文字取气泡条；未收录在 bubbles.bin 时可按需用 GDI 动态渲染并缓存。"""
     if not text:
         return None
-    return bubbles.get(text)
+    hit = bubbles.get(text)
+    if hit is not None:
+        return hit
+    if dynamic_renderer is not None:
+        rendered = dynamic_renderer(text)
+        if len(rendered) == BUBBLE_BYTES:
+            bubbles[text] = rendered
+            return rendered
+    return None

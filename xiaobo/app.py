@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import logging
 import logging.handlers
 import random
@@ -10,8 +11,11 @@ from typing import Any, Dict, Optional
 
 from . import actions as actions_module
 from . import autostart
+from . import bubbles as bubbles_module
 from . import config as config_module
 from . import menu as menu_model
+from . import settings_ui
+from . import sound as sound_module
 from . import win32 as w32
 from .actions import load_catalog
 from .bubbles import load_bubbles
@@ -41,6 +45,7 @@ from .texts import (
 TIMER_ANIM = 1
 TIMER_FULLSCREEN = 2
 FULLSCREEN_POLL_MS = 1500
+DRAG_LOOP_RANGE = (30, 85)
 
 
 class XiaoboApp:
@@ -77,8 +82,13 @@ class XiaoboApp:
         self.click_through = bool(state["click_through"])
         self.auto_hide_fullscreen = bool(state["auto_hide_fullscreen"])
         self.reminder_minutes = int(state["reminder_minutes"])
+        self.sound_enabled = bool(state["sound_enabled"])
+        self.night_mode_auto = bool(state["night_mode_auto"])
         self.first_run_done = bool(state["first_run_done"])
         self.hide_tip_shown = bool(state["hide_tip_shown"])
+        self.dpi = 96
+        self.sound = sound_module.SoundPlayer(enabled=self.sound_enabled)
+        self._settings_dlg: Optional[settings_ui.SettingsDialog] = None
 
         self.controller = Controller(
             self.catalog,
@@ -136,14 +146,28 @@ class XiaoboApp:
             on_hover=self.on_hover,
             on_hotkey=self.on_hotkey,
             on_display_change=self.on_display_change,
+            on_dpi_change=self.on_dpi_change,
             on_taskbar_created=self.on_taskbar_created,
             on_session_lock=self.on_session_lock,
             on_pack_ready=self.on_pack_ready,
             on_destroy=self.on_destroy,
             on_error=self.on_error,
         )
+        self.dpi = w32.get_dpi_for_window(self.window.hwnd)
         self.window.set_opacity(self.opacity)
-        self.window.set_scale(self.scale)
+        new_w, new_h = self.window.set_scale(self.scale, dpi=self.dpi)
+        # 高分屏（150%/200% DPI）下首次启动或位置跑出屏幕时，按实际缩放后窗口宽高重新定位
+        if not self.config_file.exists() or not config_module.position_visible(
+            self.x, self.y, self.virtual, width=new_w, height=new_h
+        ):
+            self.x, self.y = config_module.default_position(self.work_area, width=new_w, height=new_h)
+            self.window.move_to(self.x, self.y)
+        else:
+            mon = w32.get_monitor_work_area(self.x + new_w // 2, self.y + new_h // 2)
+            cx, cy = config_module.clamp_position(self.x, self.y, mon, width=new_w, height=new_h)
+            if (cx, cy) != (self.x, self.y):
+                self.x, self.y = cx, cy
+                self.window.move_to(cx, cy)
         self.window.set_topmost(self.always_on_top)
         if self.click_through:
             self.window.set_click_through(True)
@@ -214,7 +238,9 @@ class XiaoboApp:
             shown = self.action_bubble
         else:
             shown = ""
-        strip = self.bubbles.get(shown) if shown else None
+        strip = bubbles_module.get_strip(
+            self.bubbles, shown, dynamic_renderer=w32.render_dynamic_bubble
+        ) if shown else None
         index = max(0, min(self.frame_index, self.pack.count - 1))
         buf = self.composer.compose(
             self.pack.frame(index),
@@ -224,11 +250,15 @@ class XiaoboApp:
         )
         self.window.paint(buf)
 
-    def _enter_action(self, action, now: int, pack=None) -> None:
+    def _enter_action(self, action, now: int, pack=None, bubble_override: Optional[str] = None) -> None:
         self.pack = pack if pack is not None else self.cache.get(action.key)
         self.frame_index = 0
         self.frame_started_at = now
-        self.action_bubble = action.bubble
+        if bubble_override is not None:
+            self.action_bubble = bubble_override
+        else:
+            self.action_bubble = self.controller.pick_bubble_text(action)
+        self.sound.play_for_action(action.key)
 
     def _enter_quiet_loop(self, action, now: int, pack=None) -> None:
         """切到安静模式的持续动作循环：直接从循环起点帧开始，绝不闪第 0 帧。"""
@@ -268,11 +298,22 @@ class XiaoboApp:
         else:
             self.window.kill_timer(TIMER_FULLSCREEN)
 
+    def _is_drag_looping(self) -> bool:
+        return self._dragging and self.controller.current.key == "picked-up"
+
     def _compute_next_delay_ms(self, now: int) -> Optional[int]:
         delays = []
         if self.flash_text and now < self.flash_until:
             delays.append(max(10, self.flash_until - now))
-        if self.controller.is_looping:
+        if self._is_drag_looping():
+            s, e = DRAG_LOOP_RANGE
+            e = min(e, self.pack.count - 1)
+            frame_delay = self.pack.next_frame_delay_ms(
+                now - self.frame_started_at, loop=True, start=s, end=e
+            )
+            if frame_delay is not None:
+                delays.append(frame_delay)
+        elif self.controller.is_looping:
             if self.controller.quiet_mode:
                 start, end = self.controller.quiet_loop_range
             else:
@@ -378,7 +419,7 @@ class XiaoboApp:
             self.flash_text = ""
             changed = True
 
-        # 久坐伸懒腰/喝水提醒（有 drink-water 时与 stretch 自动轮换）
+        # 久坐伸懒腰/喝水提醒（有 drink-water 时与 stretch 自动轮换，支持动态时长文案）
         if self.controller.is_reminder_due(now) and not self._dragging:
             self.controller.schedule_next_reminder(now)
             rem_action = self.controller.pick_reminder_action(exclude_keys=self.cache.broken_keys)
@@ -386,19 +427,29 @@ class XiaoboApp:
                 try:
                     pack = self.cache.get(rem_action.key)
                     action = self.controller.trigger(rem_action.key, now)
-                    self._enter_action(action, now, pack=pack)
+                    rem_text = (
+                        "坐了 %d 分钟啦，喝口水吧~" % self.reminder_minutes
+                        if rem_action.key == "drink-water"
+                        else "坐了 %d 分钟啦，伸个懒腰吧~" % self.reminder_minutes
+                    )
+                    self._enter_action(action, now, pack=pack, bubble_override=rem_text)
                     changed = True
                 except Exception as exc:  # noqa: BLE001
                     self.log.warning("久坐提醒动作加载失败 %s：%s", rem_action.key, exc)
 
-        # 自动随机动作
+        # 自动随机动作（结合深夜作息感知）
         if (
             self.controller.is_idle
             and now >= self.controller.next_random_at
             and not self.quiet_mode
             and not self._dragging
         ):
-            action = self.controller.pick_random(exclude_keys=self.cache.broken_keys)
+            hour = datetime.now().hour
+            action = self.controller.pick_random(
+                exclude_keys=self.cache.broken_keys,
+                hour=hour,
+                night_mode_auto=self.night_mode_auto,
+            )
             if not action.is_idle:
                 try:
                     pack = self.cache.get(action.key)
@@ -411,7 +462,19 @@ class XiaoboApp:
             else:
                 self.controller.postpone_random(now)
 
-        if self.controller.is_looping:
+        if self._is_drag_looping():
+            s, e = DRAG_LOOP_RANGE
+            e = min(e, self.pack.count - 1)
+            elapsed = now - self.frame_started_at
+            # 先正常播完起手 0..s，之后一直在悬空中段 s..e 循环，绝不在半空切回端坐
+            if elapsed < self.pack._ends[s]:
+                index = self.pack.frame_index(elapsed, loop=False)
+            else:
+                index = self.pack.frame_index(elapsed - self.pack._ends[s], loop=True, start=s, end=e)
+            if index != self.frame_index:
+                self.frame_index = index
+                changed = True
+        elif self.controller.is_looping:
             if self.controller.quiet_mode:
                 start, end = self.controller.quiet_loop_range
             else:
@@ -531,7 +594,7 @@ class XiaoboApp:
                 self.log.warning("拖拽动作加载失败：%s", exc)
 
     def on_drag_move(self, x: int, y: int) -> None:
-        w, h = config_module.scaled_size(self.scale)
+        w, h = self.window.width, self.window.height
         mon = w32.get_monitor_work_area(x + w // 2, y + h // 2)
         cx, cy = config_module.clamp_position(x, y, mon, width=w, height=h)
         self.window.move_to(cx, cy)
@@ -551,10 +614,18 @@ class XiaoboApp:
                 self._paint(now)
         self._reschedule_timers(now)
 
+    def on_dpi_change(self, dpi: int) -> None:
+        if dpi < 96 or dpi == self.dpi:
+            return
+        self.dpi = int(dpi)
+        self.window.set_scale(self.scale, dpi=self.dpi)
+        if self._is_rendering_active():
+            self._paint(self.now())
+
     def on_display_change(self) -> None:
         self.work_area = w32.get_work_area()
         self.virtual = w32.get_virtual_screen()
-        w, h = config_module.scaled_size(self.scale)
+        w, h = self.window.width, self.window.height
         if not config_module.position_visible(self.x, self.y, self.virtual, width=w, height=h):
             nx, ny = config_module.default_position(self.work_area, width=w, height=h)
         else:
@@ -590,6 +661,8 @@ class XiaoboApp:
             "click_through": self.click_through,
             "auto_hide_fullscreen": self.auto_hide_fullscreen,
             "reminder_minutes": self.reminder_minutes,
+            "sound_enabled": self.sound_enabled,
+            "night_mode_auto": self.night_mode_auto,
         }
 
     def on_right_click(self) -> None:
@@ -697,6 +770,8 @@ class XiaoboApp:
             "click_through": self.click_through,
             "auto_hide_fullscreen": self.auto_hide_fullscreen,
             "reminder_minutes": self.reminder_minutes,
+            "sound_enabled": self.sound_enabled,
+            "night_mode_auto": self.night_mode_auto,
             "first_run_done": self.first_run_done,
             "hide_tip_shown": self.hide_tip_shown,
         }
@@ -707,7 +782,7 @@ class XiaoboApp:
         current = self.now() if now is None else now
         self.work_area = w32.get_work_area()
         self.virtual = w32.get_virtual_screen()
-        w, h = config_module.scaled_size(self.scale)
+        w, h = self.window.width, self.window.height
         x, y = config_module.default_position(self.work_area, width=w, height=h)
         self.x, self.y = x, y
         self.window.move_to(x, y)
@@ -766,9 +841,9 @@ class XiaoboApp:
         if percent not in config_module.VALID_SCALES:
             return
         current = self.now() if now is None else now
-        old_w, old_h = config_module.scaled_size(self.scale)
+        old_w, old_h = self.window.width, self.window.height
         self.scale = int(percent)
-        new_w, new_h = self.window.set_scale(self.scale)
+        new_w, new_h = self.window.set_scale(self.scale, dpi=self.dpi)
         # 以右下角为锚点缩放，视觉位置更稳
         nx = self.x + (old_w - new_w)
         ny = self.y + (old_h - new_h)
@@ -822,6 +897,61 @@ class XiaoboApp:
         self.controller.set_reminder(self.reminder_minutes, current)
         self._save_config()
         self._reschedule_timers(current)
+
+    def toggle_sound(self, now: Optional[int] = None) -> None:
+        self.sound_enabled = not self.sound_enabled
+        self.sound.enabled = self.sound_enabled
+        self._save_config()
+        if self.sound_enabled:
+            self.sound.play_for_action("meow")
+
+    def toggle_night_mode(self, now: Optional[int] = None) -> None:
+        self.night_mode_auto = not self.night_mode_auto
+        self._save_config()
+
+    def open_settings(self) -> None:
+        if self._settings_dlg is not None and self._settings_dlg.hwnd:
+            self._settings_dlg.show()
+            return
+        quiet_choices = [("", "关闭（正常随机）")] + [
+            (key, label) for key, label, _r in self.catalog.quiet_actions
+        ]
+        current = dict(self._menu_kwargs())
+        current["always_on_top"] = self.always_on_top
+        current["quiet_key"] = self.quiet_key
+        current["autostart"] = autostart.is_enabled()
+        self._settings_dlg = settings_ui.SettingsDialog(
+            self.window.hwnd, current, quiet_choices, self.apply_settings, dpi=self.dpi
+        )
+        self._settings_dlg.show()
+
+    def apply_settings(self, values: Dict[str, Any], now: Optional[int] = None) -> None:
+        current = self.now() if now is None else now
+        if values.get("opacity") != self.opacity:
+            self.set_opacity(int(values["opacity"]), current)
+        if values.get("scale") != self.scale:
+            self.set_scale(int(values["scale"]), current)
+        if values.get("frequency") != self.frequency:
+            self.set_frequency(str(values["frequency"]), current)
+        if values.get("reminder_minutes") != self.reminder_minutes:
+            self.set_reminder(int(values["reminder_minutes"]), current)
+        want_quiet = str(values.get("quiet_key", ""))
+        if want_quiet != self.quiet_key:
+            self.set_quiet_action(want_quiet or None, current)
+        if bool(values.get("show_bubbles", True)) != self.show_bubbles:
+            self.toggle_bubbles(current)
+        if bool(values.get("sound_enabled", False)) != self.sound_enabled:
+            self.toggle_sound(current)
+        if bool(values.get("night_mode_auto", True)) != self.night_mode_auto:
+            self.toggle_night_mode(current)
+        if bool(values.get("always_on_top", True)) != self.always_on_top:
+            self.toggle_topmost(current)
+        if bool(values.get("auto_hide_fullscreen", True)) != self.auto_hide_fullscreen:
+            self.toggle_auto_hide_fullscreen(current)
+        if bool(values.get("click_through", False)) != self.click_through:
+            self.toggle_click_through(current)
+        if "autostart" in values and bool(values["autostart"]) != autostart.is_enabled():
+            autostart.set_enabled(bool(values["autostart"]), self.app_dir)
 
     def toggle_autostart(self, now: Optional[int] = None) -> None:
         current = self.now() if now is None else now
@@ -882,6 +1012,9 @@ class XiaoboApp:
             menu_model.CMD_REMINDER_0: lambda: self.set_reminder(0, current),
             menu_model.CMD_REMINDER_45: lambda: self.set_reminder(45, current),
             menu_model.CMD_REMINDER_60: lambda: self.set_reminder(60, current),
+            menu_model.CMD_SETTINGS: self.open_settings,
+            menu_model.CMD_SOUND: lambda: self.toggle_sound(current),
+            menu_model.CMD_NIGHT_MODE: lambda: self.toggle_night_mode(current),
         }
         fn = handlers.get(cmd_id)
         if fn is not None:
@@ -895,6 +1028,9 @@ class XiaoboApp:
         self.window.destroy()
 
     def on_destroy(self) -> None:
+        if self._settings_dlg is not None:
+            self._settings_dlg.close()
+            self._settings_dlg = None
         self.cache.shutdown()
         if self.tray is not None:
             try:

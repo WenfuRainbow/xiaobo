@@ -98,6 +98,8 @@ def default_state(work_area: Bounds) -> Dict[str, Any]:
         "click_through": False,
         "auto_hide_fullscreen": True,
         "reminder_minutes": 0,
+        "sound_enabled": False,
+        "night_mode_auto": True,
         "first_run_done": False,
         "hide_tip_shown": False,
     }
@@ -127,6 +129,8 @@ def load_state(
     state["show_bubbles"] = _bool_or(raw, "show_bubbles", True)
     state["click_through"] = _bool_or(raw, "click_through", False)
     state["auto_hide_fullscreen"] = _bool_or(raw, "auto_hide_fullscreen", True)
+    state["sound_enabled"] = _bool_or(raw, "sound_enabled", False)
+    state["night_mode_auto"] = _bool_or(raw, "night_mode_auto", True)
     state["first_run_done"] = _bool_or(raw, "first_run_done", False)
     state["hide_tip_shown"] = _bool_or(raw, "hide_tip_shown", False)
 

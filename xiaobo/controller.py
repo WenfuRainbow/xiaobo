@@ -14,6 +14,7 @@ import random
 from typing import Collection, Optional
 
 from .actions import Action, ActionCatalog, HOVER_KEYS, QUIET_LOOP_RANGES, REMINDER_KEYS
+from .texts import ACTION_BUBBLE_VARIANTS
 
 FREQUENCY_RANGES: dict[str, tuple[int, int]] = {
     "quiet": (90000, 180000),
@@ -25,6 +26,7 @@ IDLE_MIN_MS, IDLE_MAX_MS = FREQUENCY_RANGES["normal"]
 HOVER_COOLDOWN_MS = 30000
 RAPID_CLICK_WINDOW_MS = 3000
 RAPID_CLICK_COUNT = 3
+NIGHT_PREFERRED_KEYS: tuple[str, ...] = ("curl-sleep", "sleep-wake", "yawn", "loaf-rest", "slow-blink")
 
 
 class Controller:
@@ -157,7 +159,12 @@ class Controller:
         self.quiet_looping = True
         return action
 
-    def pick_random(self, exclude_keys: Collection[str] = ()) -> Action:
+    def pick_random(
+        self,
+        exclude_keys: Collection[str] = (),
+        hour: Optional[int] = None,
+        night_mode_auto: bool = False,
+    ) -> Action:
         excluded = set(exclude_keys)
         pool = [
             a
@@ -170,7 +177,21 @@ class Controller:
             pool = [a for a in self.catalog.random_pool if a.key not in excluded]
         if not pool:
             return self.catalog.idle
+        # 深夜作息感知（23:00~05:59）：提高安静/打盹/蜷睡动作权重
+        if night_mode_auto and hour is not None and (hour >= 23 or hour < 6):
+            night_pool = [a for a in pool if a.key in NIGHT_PREFERRED_KEYS]
+            if night_pool and self._rng.random() < 0.7:
+                return self._rng.choice(night_pool)
         return self._rng.choice(pool)
+
+    def pick_bubble_text(self, action: Action) -> str:
+        """为动作挑选气泡文案（支持多变体随机台词，避免长期单一重复）。"""
+        if not action.bubble:
+            return ""
+        variants = ACTION_BUBBLE_VARIANTS.get(action.key)
+        if variants:
+            return self._rng.choice(variants)
+        return action.bubble
 
     def pick_hover_action(self, now_ms: int, exclude_keys: Collection[str] = ()) -> Optional[Action]:
         """鼠标悬停微交互：仅在普通待机且冷却结束后触发。"""

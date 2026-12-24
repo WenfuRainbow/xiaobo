@@ -1,4 +1,9 @@
-"""预烘焙动作帧包（.xbf）的加载、LRU 缓存、损坏隔离与后台异步预加载。"""
+"""预烘焙动作帧包（.xbf）的加载、按内存预算 LRU 缓存、损坏隔离与后台异步预加载。
+
+支持两种向后兼容格式：
+- XBF1：zlib(原始预乘 BGRA 帧序列)
+- XBF2：zlib(第 0 帧原始 + 后续帧逐字节 XOR 帧差)，无损还原且体积大幅减小。
+"""
 
 from __future__ import annotations
 
@@ -13,7 +18,9 @@ from typing import Callable, List, Optional
 
 from .actions import ActionCatalog, IDLE_KEY
 
-MAGIC = b"XBF1"
+MAGIC_V1 = b"XBF1"
+MAGIC_V2 = b"XBF2"
+MAGIC = MAGIC_V1
 _HEADER = struct.Struct("<4sHHHH")
 _LENGTH = struct.Struct("<I")
 
@@ -25,7 +32,17 @@ class FramePackError(Exception):
 class FramePack:
     """一个动作的全部帧与每帧时长。"""
 
-    __slots__ = ("key", "count", "width", "height", "durations", "total_ms", "_ends", "_data", "_frame_bytes")
+    __slots__ = (
+        "key",
+        "count",
+        "width",
+        "height",
+        "durations",
+        "total_ms",
+        "_ends",
+        "_data",
+        "_frame_bytes",
+    )
 
     def __init__(
         self,
@@ -56,6 +73,10 @@ class FramePack:
             ends.append(acc)
         self._ends = ends
         self._data = data
+
+    @property
+    def memory_bytes(self) -> int:
+        return len(self._data)
 
     def frame(self, index: int) -> memoryview:
         """返回第 index 帧的预乘 BGRA 像素视图（零拷贝）。"""
@@ -120,15 +141,49 @@ class FramePack:
         return max(10, self._ends[idx] - elapsed_ms)
 
 
+def _decode_xor_frames(raw: bytes, count: int, frame_bytes: int) -> bytes:
+    """将 XBF2 逐帧 XOR 差分流无损还原为连续预乘 BGRA 字节（纯标准库大整数加速）。"""
+    if len(raw) != count * frame_bytes:
+        return raw
+    if count <= 1:
+        return raw
+    out = bytearray(len(raw))
+    prev_bytes = raw[:frame_bytes]
+    out[:frame_bytes] = prev_bytes
+    prev_int = int.from_bytes(prev_bytes, "little")
+    for i in range(1, count):
+        off = i * frame_bytes
+        diff_int = int.from_bytes(raw[off : off + frame_bytes], "little")
+        prev_int ^= diff_int
+        out[off : off + frame_bytes] = prev_int.to_bytes(frame_bytes, "little")
+    return bytes(out)
+
+
+def encode_xor_frames(raw: bytes, count: int, frame_bytes: int) -> bytes:
+    """将连续预乘 BGRA 帧序列编码为 XBF2 逐帧 XOR 差分流。"""
+    if count <= 1:
+        return raw
+    out = bytearray(len(raw))
+    prev_bytes = raw[:frame_bytes]
+    out[:frame_bytes] = prev_bytes
+    prev_int = int.from_bytes(prev_bytes, "little")
+    for i in range(1, count):
+        off = i * frame_bytes
+        cur_int = int.from_bytes(raw[off : off + frame_bytes], "little")
+        out[off : off + frame_bytes] = (cur_int ^ prev_int).to_bytes(frame_bytes, "little")
+        prev_int = cur_int
+    return bytes(out)
+
+
 def load_pack(path: Path, key: Optional[str] = None) -> FramePack:
-    """读取并解压一个 .xbf 帧包。"""
+    """读取并解压一个 .xbf 帧包（同时兼容 XBF1 与 XBF2）。"""
     path = Path(path)
     raw = path.read_bytes()
     name = key or path.stem
     if len(raw) < _HEADER.size + _LENGTH.size:
         raise FramePackError("帧包过短：%s" % path)
     magic, count, width, height, reserved = _HEADER.unpack_from(raw, 0)
-    if magic != MAGIC:
+    if magic not in (MAGIC_V1, MAGIC_V2):
         raise FramePackError("帧包版本不对：%s" % path)
     if reserved != 0:
         raise FramePackError("帧包保留字段非零：%s" % path)
@@ -149,16 +204,25 @@ def load_pack(path: Path, key: Optional[str] = None) -> FramePack:
         data = zlib.decompress(payload)
     except zlib.error as exc:
         raise FramePackError("帧包解压失败：%s (%s)" % (path, exc)) from exc
+    if magic == MAGIC_V2:
+        data = _decode_xor_frames(data, count, width * height * 4)
     return FramePack(name, width, height, durations, data)
 
 
 class FrameCache:
-    """按 key 懒加载帧包，线程安全 LRU 缓存，支持后台预加载与损坏隔离；idle 常驻不淘汰。"""
+    """按 key 懒加载帧包，线程安全 LRU 缓存（同时按条数与内存字节上限控制）；idle 常驻。"""
 
-    def __init__(self, catalog: ActionCatalog, assets_dir: Path, max_items: int = 4) -> None:
+    def __init__(
+        self,
+        catalog: ActionCatalog,
+        assets_dir: Path,
+        max_items: int = 4,
+        max_bytes: int = 96 * 1024 * 1024,
+    ) -> None:
         self._catalog = catalog
         self._assets_dir = Path(assets_dir)
         self._max_items = max(2, int(max_items))
+        self._max_bytes = max(32 * 1024 * 1024, int(max_bytes))
         self._packs: "OrderedDict[str, FramePack]" = OrderedDict()
         self._broken: set[str] = set()
         self._inflight: set[str] = set()
@@ -168,6 +232,11 @@ class FrameCache:
     def has(self, key: str) -> bool:
         with self._lock:
             return key in self._packs
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return sum(p.memory_bytes for p in self._packs.values())
 
     @property
     def broken_keys(self) -> frozenset[str]:
@@ -223,7 +292,7 @@ class FrameCache:
             try:
                 self.get(key)
                 ok = True
-            except Exception:  # noqa: BLE001 - 损坏已由 get() 记录到 _broken
+            except Exception:  # noqa: BLE001
                 ok = False
             finally:
                 with self._lock:
@@ -244,7 +313,9 @@ class FrameCache:
                 del self._packs[k]
 
     def _evict_locked(self) -> None:
-        while len(self._packs) > self._max_items:
+        while len(self._packs) > self._max_items or (
+            len(self._packs) > 2 and sum(p.memory_bytes for p in self._packs.values()) > self._max_bytes
+        ):
             victim = None
             for k in self._packs:
                 if k != IDLE_KEY:

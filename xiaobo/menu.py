@@ -35,6 +35,9 @@ CMD_AUTO_HIDE_FULLSCREEN = 1332
 CMD_REMINDER_0 = 1340
 CMD_REMINDER_45 = 1341
 CMD_REMINDER_60 = 1342
+CMD_SETTINGS = 1350
+CMD_SOUND = 1351
+CMD_NIGHT_MODE = 1352
 
 
 @dataclass(frozen=True)
@@ -116,6 +119,8 @@ def _settings_submenu(
     click_through: bool = False,
     auto_hide_fullscreen: bool = True,
     reminder_minutes: int = 0,
+    sound_enabled: bool = False,
+    night_mode_auto: bool = True,
 ) -> SubMenu:
     return SubMenu(
         "外观与防打扰",
@@ -154,6 +159,8 @@ def _settings_submenu(
             ),
             SEP,
             MenuItem(CMD_SHOW_BUBBLES, "显示动作气泡", checked=show_bubbles),
+            MenuItem(CMD_SOUND, "开启轻音效", checked=sound_enabled),
+            MenuItem(CMD_NIGHT_MODE, "深夜作息陪伴", checked=night_mode_auto),
             MenuItem(CMD_CLICK_THROUGH, "鼠标穿透并锁定位置", checked=click_through),
             MenuItem(CMD_AUTO_HIDE_FULLSCREEN, "全屏/投屏时自动隐藏", checked=auto_hide_fullscreen),
         ),
@@ -173,6 +180,8 @@ def build_pet_menu(
     click_through: bool = False,
     auto_hide_fullscreen: bool = True,
     reminder_minutes: int = 0,
+    sound_enabled: bool = False,
+    night_mode_auto: bool = True,
 ) -> Tuple[MenuEntry, ...]:
     """桌宠窗口的右键菜单。"""
     return (
@@ -188,7 +197,10 @@ def build_pet_menu(
             click_through=click_through,
             auto_hide_fullscreen=auto_hide_fullscreen,
             reminder_minutes=reminder_minutes,
+            sound_enabled=sound_enabled,
+            night_mode_auto=night_mode_auto,
         ),
+        MenuItem(CMD_SETTINGS, "偏好设置…"),
         MenuItem(CMD_RESET, "回到右下角"),
         MenuItem(CMD_TOPMOST, "始终置顶", checked=always_on_top),
         MenuItem(CMD_AUTOSTART, "开机自动启动", checked=autostart),
@@ -213,6 +225,8 @@ def build_tray_menu(
     click_through: bool = False,
     auto_hide_fullscreen: bool = True,
     reminder_minutes: int = 0,
+    sound_enabled: bool = False,
+    night_mode_auto: bool = True,
 ) -> Tuple[MenuEntry, ...]:
     """托盘图标的右键菜单。"""
     toggle_label = "隐藏小波 (Ctrl+Alt+X)" if visible else "显示小波 (Ctrl+Alt+X)"
@@ -230,7 +244,10 @@ def build_tray_menu(
             click_through=click_through,
             auto_hide_fullscreen=auto_hide_fullscreen,
             reminder_minutes=reminder_minutes,
+            sound_enabled=sound_enabled,
+            night_mode_auto=night_mode_auto,
         ),
+        MenuItem(CMD_SETTINGS, "偏好设置…"),
         MenuItem(CMD_RESET, "回到右下角"),
         MenuItem(CMD_TOPMOST, "始终置顶", checked=always_on_top),
         MenuItem(CMD_AUTOSTART, "开机自动启动", checked=autostart),
