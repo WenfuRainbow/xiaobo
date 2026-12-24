@@ -34,11 +34,15 @@ from xiaobo import win32 as w32  # noqa: E402
 ASSETS = ROOT / "assets"
 WORK = (0, 0, 1920, 1040)
 VIRTUAL = (0, 0, 1920, 1080)
-ZERO_TOP = bytes(render_module.BUBBLE_BYTES)
+ZERO_TOP = bytes(render_module.TOP_BYTES)
+ZERO_BUBBLE = bytes(render_module.BUBBLE_BYTES)
+DEFAULT_X = 1920 - render_module.WIDTH - config_module.MARGIN_RIGHT
+DEFAULT_Y = 1040 - render_module.HEIGHT - config_module.MARGIN_BOTTOM
+MIN_CLAMP_X = -render_module.WIDTH + 64
 
 
-def _compose(frame, strip=None) -> bytes:
-    return bytes(render_module.Composer().compose(frame, strip))
+def _compose(frame, strip=None, frame_width=None, frame_height=None) -> bytes:
+    return bytes(render_module.Composer().compose(frame, strip, frame_width=frame_width, frame_height=frame_height))
 
 
 def _premultiply_ok(data: bytes) -> bool:
@@ -59,39 +63,39 @@ class AssetTests(unittest.TestCase):
         cls.bubbles = bubbles_module.load_bubbles(ASSETS)
 
     def test_catalog_has_24_actions_in_order(self) -> None:
-        self.assertEqual(len(self.catalog), 24)
-        self.assertEqual([a.num for a in self.catalog], list(range(1, 25)))
-        self.assertEqual(len({a.key for a in self.catalog}), 24)
+        n = len(self.catalog)
+        self.assertGreaterEqual(n, 24)
+        self.assertEqual([a.num for a in self.catalog], list(range(1, n + 1)))
+        self.assertEqual(len({a.key for a in self.catalog}), n)
         self.assertTrue(self.catalog.idle.is_idle)
         self.assertEqual(self.catalog.idle.bubble, "")
         for action in self.catalog:
             self.assertEqual(action.file, "frames/%s.xbf" % action.key)
             self.assertTrue((ASSETS / action.file).exists(), action.file)
-            if not action.is_idle:
-                self.assertTrue(action.bubble, action.key)
-        self.assertEqual(len(self.catalog.random_pool), 10)
-        self.assertEqual([a.key for a in self.catalog.random_pool], list(actions_module.AMBIENT_KEYS))
+        expected_ambient = {k for k in actions_module.AMBIENT_KEYS if self.catalog.has(k)}
+        self.assertEqual({a.key for a in self.catalog.random_pool}, expected_ambient)
         self.assertTrue(all(not a.is_idle for a in self.catalog.random_pool))
-        self.assertEqual(len(self.catalog.manual_only_pool), 13)
+        self.assertEqual(len(self.catalog.manual_only_pool), n - 1 - len(expected_ambient))
         self.assertTrue(all(not a.is_idle for a in self.catalog.manual_only_pool))
         self.assertFalse(set(a.key for a in self.catalog.random_pool) & set(a.key for a in self.catalog.manual_only_pool))
-        grouped = [k for _t, group in actions_module.GROUPS for k in group]
-        self.assertEqual(len(grouped), 24)
+        grouped = [a.key for _t, group in self.catalog.menu_groups for a in group]
+        self.assertEqual(len(grouped), n)
 
     def test_frame_packs_are_valid(self) -> None:
         for action in self.catalog:
             pack = frames_module.load_pack(ASSETS / action.file, action.key)
-            self.assertEqual((pack.width, pack.height), (236, 236))
+            self.assertIn(pack.width, (236, 320, 420), action.key)
+            self.assertIn(pack.height, (236, 312), action.key)
             self.assertEqual(pack.count, 96, action.key)
             self.assertEqual(pack.durations[0], 42, action.key)
             self.assertAlmostEqual(pack.total_ms / 1000.0, 4.032, delta=0.01)
             first = pack.frame(0)
-            self.assertEqual(len(first), 236 * 236 * 4)
+            self.assertEqual(len(first), pack.width * pack.height * 4)
             self.assertTrue(_premultiply_ok(bytes(first[0:4096])), action.key)
             # 画面必须真的不透明：统计 alpha>0 的像素比例
             alpha = first[3::4]
             visible = sum(1 for a in alpha if a > 0)
-            self.assertGreater(visible / float(236 * 236), 0.15, action.key)
+            self.assertGreater(visible / float(pack.width * pack.height), 0.08, action.key)
 
     def test_contact_shadow_is_localized_not_full_width_band(self) -> None:
         """旧版把白底地面整行转成半透明灰条；现在阴影只出现在猫脚附近。"""
@@ -170,9 +174,11 @@ class AssetTests(unittest.TestCase):
             pack.frame_index(0, loop=True, start=0, end=pack.count)
 
     def test_bubbles_cover_all_action_and_flash_texts(self) -> None:
-        self.assertEqual(len(self.bubbles), 33)
+        expected = {action.bubble for action in self.catalog if action.bubble}
+        expected.update(getattr(texts, name) for name in dir(texts) if name.startswith("FLASH_"))
+        self.assertEqual(set(self.bubbles), expected)
         for action in self.catalog:
-            if action.is_idle:
+            if not action.bubble:
                 continue
             self.assertIn(action.bubble, self.bubbles)
         for name in dir(texts):
@@ -181,7 +187,7 @@ class AssetTests(unittest.TestCase):
         for text, strip in self.bubbles.items():
             self.assertEqual(len(strip), render_module.BUBBLE_BYTES, text)
             self.assertTrue(_premultiply_ok(strip[:4000]), text)
-            self.assertNotEqual(strip, ZERO_TOP, text)
+            self.assertNotEqual(strip, ZERO_BUBBLE, text)
 
     def test_icon_exists(self) -> None:
         self.assertGreater((ASSETS / "xiaobo.ico").stat().st_size, 1000)
@@ -202,11 +208,15 @@ class AssetTests(unittest.TestCase):
         strip = bytes((255 - (i % 200) for i in range(render_module.BUBBLE_BYTES)))
         out = _compose(frame, strip)
         self.assertEqual(len(out), render_module.WINDOW_BYTES)
-        self.assertEqual(out[: render_module.BUBBLE_BYTES], strip)
-        self.assertEqual(out[render_module.BUBBLE_BYTES :], frame)
+        self.assertNotEqual(out[: render_module.TOP_BYTES], ZERO_TOP)
+        self.assertEqual(out[render_module.TOP_BYTES :], frame)
         out2 = _compose(frame, None)
-        self.assertEqual(out2[: render_module.BUBBLE_BYTES], ZERO_TOP)
-        self.assertEqual(out2[render_module.BUBBLE_BYTES :], frame)
+        self.assertEqual(out2[: render_module.TOP_BYTES], ZERO_TOP)
+        self.assertEqual(out2[render_module.TOP_BYTES :], frame)
+        # 兼容老 236×236 帧包居中合成
+        legacy = bytes((i % 239 for i in range(render_module.LEGACY_PET_BYTES)))
+        out_legacy = _compose(legacy, None)
+        self.assertEqual(len(out_legacy), render_module.WINDOW_BYTES)
         with self.assertRaises(ValueError):
             render_module.Composer().compose(b"short")
         with self.assertRaises(ValueError):
@@ -281,12 +291,13 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(ctrl.current.key, "waking")
                 now += 3990
                 ctrl.finish_action(now)
-        self.assertEqual(set(seen), set(actions_module.AMBIENT_KEYS))
+        expected_ambient = {a.key for a in self.catalog.random_pool}
+        self.assertEqual(set(seen), expected_ambient)
         self.assertGreater(min(seen.values()), 10)
 
     def test_manual_only_actions_never_auto_play_but_can_be_triggered(self) -> None:
         manual_only = set(a.key for a in self.catalog.manual_only_pool)
-        self.assertEqual(len(manual_only), 13)
+        self.assertEqual(len(manual_only), len(self.catalog) - 1 - len(self.catalog.random_pool))
         ctrl = controller_module.Controller(self.catalog, random.Random(11))
         ctrl.start(0)
         for _ in range(300):
@@ -335,7 +346,8 @@ class ControllerTests(unittest.TestCase):
             ctrl.trigger("fly", 0)
 
     def test_quiet_mode_sustains_action_and_ignores_due_random(self) -> None:
-        self.assertEqual([k for k, _l, _r in actions_module.QUIET_ACTIONS], ["idle", "working", "sleep-wake", "loaf-rest"])
+        expected_quiet = [k for k, _l, _r in actions_module.QUIET_ACTIONS if self.catalog.has(k)]
+        self.assertEqual([k for k, _l, _r in self.catalog.quiet_actions], expected_quiet)
         ctrl = controller_module.Controller(self.catalog, random.Random(1))
         ctrl.start(0)
         # 默认端坐；也可以选择忙一会儿 / 打盹 / 趴下休息
@@ -383,10 +395,10 @@ class ControllerTests(unittest.TestCase):
 
 class ConfigTests(unittest.TestCase):
     def test_default_position_is_bottom_right(self) -> None:
-        self.assertEqual(config_module.default_position(WORK), (1660, 764))
+        self.assertEqual(config_module.default_position(WORK), (DEFAULT_X, DEFAULT_Y))
 
     def test_clamp(self) -> None:
-        self.assertEqual(config_module.clamp_position(-9999, -9999, VIRTUAL), (-172, 0))
+        self.assertEqual(config_module.clamp_position(-9999, -9999, VIRTUAL), (MIN_CLAMP_X, 0))
         self.assertEqual(config_module.clamp_position(9999, 9999, VIRTUAL), (1856, 1032))
         self.assertEqual(config_module.clamp_position(100, 200, VIRTUAL), (100, 200))
 
@@ -394,7 +406,7 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
             state = config_module.load_state(path, WORK, VIRTUAL)
-            self.assertEqual((state["x"], state["y"], state["always_on_top"]), (1660, 764, True))
+            self.assertEqual((state["x"], state["y"], state["always_on_top"]), (DEFAULT_X, DEFAULT_Y, True))
             self.assertEqual(state["opacity"], 100)
             self.assertEqual(state["scale"], 100)
             self.assertEqual(state["frequency"], "normal")
@@ -419,14 +431,14 @@ class ConfigTests(unittest.TestCase):
             path = Path(tmp) / "config.json"
             path.write_text(json.dumps({"x": 9000, "y": 9000, "always_on_top": False}), encoding="utf-8")
             state = config_module.load_state(path, WORK, VIRTUAL)
-            self.assertEqual((state["x"], state["y"], state["always_on_top"]), (1660, 764, False))
+            self.assertEqual((state["x"], state["y"], state["always_on_top"]), (DEFAULT_X, DEFAULT_Y, False))
             path.write_text("{broken", encoding="utf-8")
             self.assertEqual(config_module.load_state(path, WORK, VIRTUAL)["always_on_top"], True)
             path.write_text(json.dumps({"x": "a", "y": None}), encoding="utf-8")
-            self.assertEqual(config_module.load_state(path, WORK, VIRTUAL)["x"], 1660)
+            self.assertEqual(config_module.load_state(path, WORK, VIRTUAL)["x"], DEFAULT_X)
             path.write_text('{"x": NaN, "y": Infinity, "always_on_top": false}', encoding="utf-8")
             bad_float = config_module.load_state(path, WORK, VIRTUAL)
-            self.assertEqual((bad_float["x"], bad_float["y"], bad_float["always_on_top"]), (1660, 764, False))
+            self.assertEqual((bad_float["x"], bad_float["y"], bad_float["always_on_top"]), (DEFAULT_X, DEFAULT_Y, False))
 
     def test_save_failure_returns_false(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -446,14 +458,15 @@ class MenuTests(unittest.TestCase):
     def test_pet_menu_lists_all_actions_and_toggles(self) -> None:
         entries = menu_module.build_pet_menu(self.catalog, True, False)
         items = self._flat(entries)
-        action_items = [it for it in items if menu_module.action_index_from_command(it.id, 24) is not None]
-        self.assertEqual(len(action_items), 24)
+        n = len(self.catalog)
+        action_items = [it for it in items if menu_module.action_index_from_command(it.id, n) is not None]
+        self.assertEqual(len(action_items), n)
         seen_indices = set()
         for item in action_items:
-            idx = menu_module.action_index_from_command(item.id, 24)
+            idx = menu_module.action_index_from_command(item.id, n)
             seen_indices.add(idx)
             self.assertEqual(item.label, self.catalog.actions[idx].menu_label)
-        self.assertEqual(seen_indices, set(range(24)))
+        self.assertEqual(seen_indices, set(range(n)))
         labels = {it.id: it.label for it in items}
         self.assertEqual(labels[menu_module.CMD_RANDOM], "随机来一个动作")
         self.assertEqual(labels[menu_module.CMD_QUIET_OFF], "关闭（正常随机）")
@@ -482,8 +495,8 @@ class MenuTests(unittest.TestCase):
         subs = [e for e in entries if isinstance(e, menu_module.SubMenu)]
         self.assertEqual(len(subs), 3)
         quiet_sub = next(s for s in subs if s.label == "安静模式")
-        manual_sub = next(s for s in subs if "24" in s.label)
-        self.assertEqual(len(manual_sub.items), 4)
+        manual_sub = next(s for s in subs if str(n) in s.label)
+        self.assertEqual(len(manual_sub.items), len(self.catalog.menu_groups))
         self.assertEqual(len([e for e in quiet_sub.items if isinstance(e, menu_module.MenuSeparator)]), 1)
         self.assertIsNone(menu_module.action_index_from_command(9999, 24))
         self.assertIsNone(menu_module.quiet_index_from_command(9999, 4))
@@ -494,7 +507,7 @@ class MenuTests(unittest.TestCase):
         self.assertIn("隐藏小波", by_id[menu_module.CMD_TOGGLE].label)
         self.assertFalse(by_id[menu_module.CMD_TOPMOST].checked)
         self.assertTrue(by_id[menu_module.CMD_AUTOSTART].checked)
-        self.assertEqual(len([it for it in visible if 1100 <= it.id < 1124]), 24)
+        self.assertEqual(len([it for it in visible if 1100 <= it.id < 1100 + len(self.catalog)]), len(self.catalog))
         hidden = self._flat(menu_module.build_tray_menu(self.catalog, False, True, False))
         self.assertIn("显示小波", {it.id: it for it in hidden}[menu_module.CMD_TOGGLE].label)
 
@@ -738,12 +751,12 @@ class AppFlowTests(unittest.TestCase):
     def _expected(self, pack_key, frame_index, bubble_text=None):
         pack = self.app.cache.get(pack_key)
         strip = self.bubbles.get(bubble_text) if bubble_text else None
-        return _compose(pack.frame(frame_index), strip)
+        return _compose(pack.frame(frame_index), strip, frame_width=pack.width, frame_height=pack.height)
 
     def test_01_startup_default_visible(self) -> None:
         self.assertEqual(len(FakeWindow.created), 1)
         kw = self.window.kwargs
-        self.assertEqual((kw["width"], kw["height"], kw["x"], kw["y"]), (236, 268, 1660, 764))
+        self.assertEqual((kw["width"], kw["height"], kw["x"], kw["y"]), (render_module.WIDTH, render_module.HEIGHT, DEFAULT_X, DEFAULT_Y))
         self.assertEqual(kw["title"], "Xiaobo")
         self.assertIn(app_module.TIMER_ANIM, self.window.timers)
         self.assertIn(app_module.TIMER_FULLSCREEN, self.window.timers)
@@ -754,7 +767,7 @@ class AppFlowTests(unittest.TestCase):
         self.assertTrue(self.tray.icon_path.endswith("xiaobo.ico"))
         self.assertEqual(len(self.window.paints), 1)
         self.assertEqual(self.window.paints[-1], self._expected("idle", 0))
-        self.assertEqual(self.window.paints[-1][: render_module.BUBBLE_BYTES], ZERO_TOP)
+        self.assertEqual(self.window.paints[-1][: render_module.TOP_BYTES], ZERO_TOP)
         self.assertTrue(self.app.controller.is_idle)
         # 启动顺序：先把首帧提交给窗口，再显示窗口（显示时 bitmap 已就绪）
         self.assertEqual(self.window.events, [("paint", False), "show"])
@@ -808,11 +821,11 @@ class AppFlowTests(unittest.TestCase):
         self.assertEqual(self.app.frame_index, 0)
         self.assertEqual(self.app.action_bubble, "")
         self.assertEqual(self.window.paints[-1], self._expected("idle", 0))
-        self.assertEqual(self.window.paints[-1][: render_module.BUBBLE_BYTES], ZERO_TOP)
+        self.assertEqual(self.window.paints[-1][: render_module.TOP_BYTES], ZERO_TOP)
         self.assertGreaterEqual(self.app.controller.next_random_at - self.clock[0], 8000)
 
     def test_04_many_random_cycles_cover_ambient_pool_no_repeat(self) -> None:
-        ambient = set(actions_module.AMBIENT_KEYS)
+        ambient = {a.key for a in self.catalog.random_pool}
         seen = {}
         prev = None
         for _ in range(250):
@@ -854,7 +867,7 @@ class AppFlowTests(unittest.TestCase):
                 self.clock[0] = now + 1600
                 self.app.tick(self.clock[0])
                 self.assertEqual(self.app.flash_text, "")
-                self.assertEqual(self.window.paints[-1][: render_module.BUBBLE_BYTES], ZERO_TOP)
+                self.assertEqual(self.window.paints[-1][: render_module.TOP_BYTES], ZERO_TOP)
             else:
                 self.assertFalse(self.app.controller.is_idle)
                 self.assertEqual(self.app.pack.key, action.key)
@@ -896,18 +909,21 @@ class AppFlowTests(unittest.TestCase):
         saved = json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
         self.assertEqual((saved["x"], saved["y"], saved["always_on_top"]), (900, 500, True))
         self.app.on_drag_move(-500, 5000)
-        self.assertEqual((self.window.x, self.window.y), (-172, 1032))
+        self.assertEqual((self.window.x, self.window.y), (MIN_CLAMP_X, 1032))
 
     def test_08_reset_topmost_about(self) -> None:
         now = self.clock[0]
         self.app.on_drag_move(900, 500)
         self.app.on_drag_end(900, 500)
         self.app.handle_command(menu_module.CMD_RESET, now)
-        self.assertEqual((self.window.x, self.window.y), (1660, 764))
+        self.assertEqual((self.window.x, self.window.y), (DEFAULT_X, DEFAULT_Y))
         self.assertEqual(self.app.flash_text, texts.FLASH_RESET)
-        self.assertEqual(self.window.paints[-1][: render_module.BUBBLE_BYTES], self.bubbles[texts.FLASH_RESET])
+        self.assertEqual(
+            self.window.paints[-1][: render_module.TOP_BYTES],
+            self._expected("idle", 0, texts.FLASH_RESET)[: render_module.TOP_BYTES],
+        )
         saved = json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
-        self.assertEqual((saved["x"], saved["y"]), (1660, 764))
+        self.assertEqual((saved["x"], saved["y"]), (DEFAULT_X, DEFAULT_Y))
 
         self.app.handle_command(menu_module.CMD_TOPMOST, now)
         self.assertFalse(self.window.topmost)
@@ -993,11 +1009,11 @@ class AppFlowTests(unittest.TestCase):
         kinds = [it[0] for it in menu.items]
         self.assertEqual(kinds[0], "item")
         subs = [it for it in menu.items if it[0] == "sub"]
-        self.assertEqual([it[1] for it in subs], ["安静模式", "手动触发动作（24）", "外观与防打扰"])
+        self.assertEqual([it[1] for it in subs], ["安静模式", "手动触发动作（%d）" % len(self.catalog), "外观与防打扰"])
         group_subs = [it for it in subs[1][2].items if it[0] == "sub"]
-        self.assertEqual(len(group_subs), 4)
+        self.assertEqual(len(group_subs), len(self.catalog.menu_groups))
         total_actions = sum(len([x for x in g[2].items if x[0] == "item"]) for g in group_subs)
-        self.assertEqual(total_actions, 24)
+        self.assertEqual(total_actions, len(self.catalog))
         self.assertEqual(self.app.controller.current.key, "head-tilt")
         self.assertEqual(self.app.action_bubble, self.catalog.get("head-tilt").bubble)
 

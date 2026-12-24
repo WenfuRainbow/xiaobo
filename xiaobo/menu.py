@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple, Union
 
-from .actions import ActionCatalog, GROUPS, QUIET_ACTIONS
+from .actions import ActionCatalog, QUIET_ACTIONS
 
 CMD_RANDOM = 1000
 CMD_ACTION_BASE = 1100
@@ -84,24 +84,25 @@ def quiet_index_from_command(cmd_id: int, count: int) -> Optional[int]:
 
 
 def _manual_submenu(catalog: ActionCatalog) -> SubMenu:
-    """按用户心智分为 4 个二级子菜单，避免单列 24 项超出一屏高度。"""
-    by_key = {action.key: action for action in catalog}
+    """按用户心智动态分为二级子菜单，新增动作自动归组显示。"""
     group_menus: List[MenuEntry] = []
-    for title, keys in GROUPS:
+    for title, group_actions in catalog.menu_groups:
         items = tuple(
-            MenuItem(action_command_id(catalog.index_of(key)), by_key[key].menu_label)
-            for key in keys
+            MenuItem(action_command_id(catalog.index_of(action.key)), action.menu_label)
+            for action in group_actions
         )
         group_menus.append(SubMenu(title, items))
     return SubMenu("手动触发动作（%d）" % len(catalog), tuple(group_menus))
 
 
-def _quiet_submenu(quiet_key: str) -> SubMenu:
+def _quiet_submenu(catalog: ActionCatalog, quiet_key: str) -> SubMenu:
     entries: List[MenuEntry] = [
         MenuItem(CMD_QUIET_OFF, "关闭（正常随机）", checked=not quiet_key),
         SEP,
     ]
     for index, (key, label, _loop_range) in enumerate(QUIET_ACTIONS):
+        if not catalog.has(key):
+            continue
         entries.append(MenuItem(quiet_command_id(index), label, checked=quiet_key == key))
     return SubMenu("安静模式", tuple(entries))
 
@@ -176,7 +177,7 @@ def build_pet_menu(
     """桌宠窗口的右键菜单。"""
     return (
         MenuItem(CMD_RANDOM, "随机来一个动作"),
-        _quiet_submenu(quiet_key),
+        _quiet_submenu(catalog, quiet_key),
         _manual_submenu(catalog),
         SEP,
         _settings_submenu(
@@ -218,7 +219,7 @@ def build_tray_menu(
     return (
         MenuItem(CMD_TOGGLE, toggle_label),
         MenuItem(CMD_RANDOM, "随机来一个动作"),
-        _quiet_submenu(quiet_key),
+        _quiet_submenu(catalog, quiet_key),
         _manual_submenu(catalog),
         SEP,
         _settings_submenu(

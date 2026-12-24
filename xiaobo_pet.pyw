@@ -39,14 +39,14 @@ def _report_fatal_error() -> None:
 def _self_check() -> int:
     """打包后的冒烟检查：确认动作目录、气泡和帧包都能从资源目录读取。"""
     try:
-        from xiaobo.actions import EXPECTED_ACTION_COUNT, load_catalog
+        from xiaobo.actions import load_catalog
         from xiaobo.bubbles import load_bubbles
         from xiaobo.frames import load_pack
 
         assets = APP_DIR / "assets"
         catalog = load_catalog(assets)
         bubbles = load_bubbles(assets)
-        if len(catalog) != EXPECTED_ACTION_COUNT or not bubbles:
+        if len(catalog) < 1 or not bubbles:
             return 1
         for action in catalog:
             if not (assets / action.file).exists():

@@ -216,7 +216,12 @@ class XiaoboApp:
             shown = ""
         strip = self.bubbles.get(shown) if shown else None
         index = max(0, min(self.frame_index, self.pack.count - 1))
-        buf = self.composer.compose(self.pack.frame(index), strip)
+        buf = self.composer.compose(
+            self.pack.frame(index),
+            strip,
+            frame_width=self.pack.width,
+            frame_height=self.pack.height,
+        )
         self.window.paint(buf)
 
     def _enter_action(self, action, now: int, pack=None) -> None:
@@ -373,17 +378,18 @@ class XiaoboApp:
             self.flash_text = ""
             changed = True
 
-        # 久坐伸懒腰提醒
+        # 久坐伸懒腰/喝水提醒（有 drink-water 时与 stretch 自动轮换）
         if self.controller.is_reminder_due(now) and not self._dragging:
             self.controller.schedule_next_reminder(now)
-            if not self.cache.is_broken("stretch"):
+            rem_action = self.controller.pick_reminder_action(exclude_keys=self.cache.broken_keys)
+            if rem_action is not None:
                 try:
-                    pack = self.cache.get("stretch")
-                    action = self.controller.trigger("stretch", now)
+                    pack = self.cache.get(rem_action.key)
+                    action = self.controller.trigger(rem_action.key, now)
                     self._enter_action(action, now, pack=pack)
                     changed = True
                 except Exception as exc:  # noqa: BLE001
-                    self.log.warning("久坐提醒动作加载失败：%s", exc)
+                    self.log.warning("久坐提醒动作加载失败 %s：%s", rem_action.key, exc)
 
         # 自动随机动作
         if (
@@ -483,8 +489,24 @@ class XiaoboApp:
     # ---- 鼠标、系统事件与托盘回调 ----
 
     def on_click(self) -> None:
-        if self.visible and not self.click_through:
-            self.trigger_random()
+        if not self.visible or self.click_through:
+            return
+        now = self.now()
+        action = self.controller.pick_click_action(now, exclude_keys=self.cache.broken_keys)
+        if action.is_idle:
+            return
+        try:
+            pack = self.cache.get(action.key)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("点击动作加载失败 %s：%s", action.key, exc)
+            self.controller.postpone_random(now)
+            return
+        action = self.controller.trigger_random(now, action=action)
+        self.flash_text = ""
+        self._enter_action(action, now, pack=pack)
+        if self._is_rendering_active():
+            self._paint(now)
+            self._reschedule_timers(now)
 
     def on_hover(self) -> None:
         if not self._is_rendering_active() or self.click_through or self._dragging:
@@ -496,6 +518,17 @@ class XiaoboApp:
 
     def on_drag_start(self) -> None:
         self._dragging = True
+        if self.catalog.has("picked-up") and not self.cache.is_broken("picked-up"):
+            now = self.now()
+            try:
+                pack = self.cache.get("picked-up")
+                action = self.controller.trigger("picked-up", now)
+                self._enter_action(action, now, pack=pack)
+                if self._is_rendering_active():
+                    self._paint(now)
+                    self._reschedule_timers(now)
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("拖拽动作加载失败：%s", exc)
 
     def on_drag_move(self, x: int, y: int) -> None:
         w, h = config_module.scaled_size(self.scale)
@@ -508,7 +541,15 @@ class XiaoboApp:
         self._dragging = False
         self.x, self.y = int(x), int(y)
         self._save_config()
-        self._reschedule_timers(self.now())
+        now = self.now()
+        if self.catalog.has("landed") and not self.cache.is_broken("landed"):
+            self.trigger("landed", now, manual=False)
+            return
+        if self.controller.current.key == "picked-up":
+            self._finish_action(now)
+            if self._is_rendering_active():
+                self._paint(now)
+        self._reschedule_timers(now)
 
     def on_display_change(self) -> None:
         self.work_area = w32.get_work_area()

@@ -13,7 +13,7 @@ from __future__ import annotations
 import random
 from typing import Collection, Optional
 
-from .actions import Action, ActionCatalog, HOVER_KEYS, QUIET_LOOP_RANGES
+from .actions import Action, ActionCatalog, HOVER_KEYS, QUIET_LOOP_RANGES, REMINDER_KEYS
 
 FREQUENCY_RANGES: dict[str, tuple[int, int]] = {
     "quiet": (90000, 180000),
@@ -23,6 +23,8 @@ FREQUENCY_RANGES: dict[str, tuple[int, int]] = {
 
 IDLE_MIN_MS, IDLE_MAX_MS = FREQUENCY_RANGES["normal"]
 HOVER_COOLDOWN_MS = 30000
+RAPID_CLICK_WINDOW_MS = 3000
+RAPID_CLICK_COUNT = 3
 
 
 class Controller:
@@ -55,6 +57,8 @@ class Controller:
         self.last_hover_at: int = -HOVER_COOLDOWN_MS
         self.reminder_minutes: int = int(reminder_minutes) if reminder_minutes in (0, 45, 60) else 0
         self.next_reminder_at: int = 0
+        self._reminder_cursor: int = 0
+        self._recent_clicks: list[int] = []
 
     @property
     def is_idle(self) -> bool:
@@ -96,6 +100,36 @@ class Controller:
             and self.next_reminder_at > 0
             and now_ms >= self.next_reminder_at
         )
+
+    def pick_reminder_action(self, exclude_keys: Collection[str] = ()) -> Optional[Action]:
+        """在可用的久坐/喝水提醒动作之间轮换（如 stretch / drink-water）。"""
+        excluded = set(exclude_keys)
+        available = [
+            self.catalog.get(k)
+            for k in REMINDER_KEYS
+            if k not in excluded and self.catalog.get(k) is not None
+        ]
+        if not available:
+            return None
+        chosen = available[self._reminder_cursor % len(available)]
+        self._reminder_cursor += 1
+        return chosen
+
+    def pick_click_action(self, now_ms: int, exclude_keys: Collection[str] = ()) -> Action:
+        """左键点击交互：3 秒内连点 3 次若存在 startled 触发炸毛彩蛋；否则常规随机。"""
+        excluded = set(exclude_keys)
+        self._recent_clicks = [t for t in self._recent_clicks if now_ms - t <= RAPID_CLICK_WINDOW_MS]
+        self._recent_clicks.append(now_ms)
+        if len(self._recent_clicks) >= RAPID_CLICK_COUNT:
+            startled = self.catalog.get("startled")
+            if startled is not None and startled.key not in excluded:
+                self._recent_clicks.clear()
+                return startled
+        if self.is_idle:
+            petted = self.catalog.get("petted")
+            if petted is not None and petted.key not in excluded and self.last_random_key != "petted":
+                return petted
+        return self.pick_random(exclude_keys=exclude_keys)
 
     def start(self, now_ms: int) -> None:
         """窗口首次显示：普通模式从端坐开始计时；安静模式回到持续动作。"""

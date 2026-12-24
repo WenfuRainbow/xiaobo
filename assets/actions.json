@@ -328,5 +328,142 @@
     ],
     "frames": 96,
     "duration_ms": 4032
+  },
+  {
+    "key": "picked-up",
+    "num": 25,
+    "file": "frames/picked-up.xbf",
+    "label": "被拎起来",
+    "bubble": "别拎我呀~",
+    "aliases": [
+      "拎起",
+      "拖拽",
+      "picked"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "landed",
+    "num": 26,
+    "file": "frames/landed.xbf",
+    "label": "稳稳落地",
+    "bubble": "稳稳落地！",
+    "aliases": [
+      "落地",
+      "landed"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "petted",
+    "num": 27,
+    "file": "frames/petted.xbf",
+    "label": "摸头呼噜",
+    "bubble": "呼噜呼噜~",
+    "aliases": [
+      "摸头",
+      "抚摸",
+      "pet"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "startled",
+    "num": 28,
+    "file": "frames/startled.xbf",
+    "label": "吓一跳",
+    "bubble": "吓我一跳！",
+    "aliases": [
+      "炸毛",
+      "受惊",
+      "startled"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "drink-water",
+    "num": 29,
+    "file": "frames/drink-water.xbf",
+    "label": "低头喝水",
+    "bubble": "记得喝口水~",
+    "aliases": [
+      "喝水",
+      "water"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "eat-snack",
+    "num": 30,
+    "file": "frames/eat-snack.xbf",
+    "label": "啃小鱼干",
+    "bubble": "真香！",
+    "aliases": [
+      "小鱼干",
+      "投喂",
+      "snack"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "peek",
+    "num": 31,
+    "file": "frames/peek.xbf",
+    "label": "探头偷看",
+    "bubble": "在忙什么呢？",
+    "aliases": [
+      "偷看",
+      "张望",
+      "peek"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "cool-shades",
+    "num": 32,
+    "file": "frames/cool-shades.xbf",
+    "label": "戴墨镜装酷",
+    "bubble": "小菜一碟~",
+    "aliases": [
+      "墨镜",
+      "装酷",
+      "cool"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "slow-blink",
+    "num": 33,
+    "file": "frames/slow-blink.xbf",
+    "label": "慢眨眼",
+    "bubble": "",
+    "aliases": [
+      "眨眼",
+      "blink"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
+  },
+  {
+    "key": "curl-sleep",
+    "num": 34,
+    "file": "frames/curl-sleep.xbf",
+    "label": "蜷成一团睡",
+    "bubble": "夜深了，早点睡…",
+    "aliases": [
+      "熟睡",
+      "蜷睡",
+      "curl"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
   }
 ]
