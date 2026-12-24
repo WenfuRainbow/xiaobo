@@ -1,31 +1,15 @@
-"""预烘焙动作帧包（.xbf）的加载与缓存。
-
-帧包是构建时把 24 条白底视频抠像、缩到 236×236、预乘 alpha 后压缩成的二进制文件，
-运行时不需要解码视频，切换动作只做一次解压和内存拷贝，不会出现黑帧。
-
-文件格式（小端）::
-
-    magic      4s       b"XBF1"
-    count      uint16   帧数
-    width      uint16   236
-    height     uint16   236
-    reserved   uint16   0
-    durations  count × uint16   每帧显示时长（毫秒）
-    length     uint32   压缩数据长度
-    payload             zlib(按帧排列的预乘 BGRA 像素，逐帧从上到下)
-
-每帧像素为 236×236×4 字节，字节顺序 B、G、R、A，颜色已按 alpha 预乘（Windows 分层窗口
-UpdateLayeredWindow 要求）。
-"""
+"""预烘焙动作帧包（.xbf）的加载、LRU 缓存、损坏隔离与后台异步预加载。"""
 
 from __future__ import annotations
 
 import bisect
-import struct
-import zlib
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+import struct
+import threading
+import zlib
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, List, Optional
 
 from .actions import ActionCatalog, IDLE_KEY
 
@@ -85,11 +69,7 @@ class FramePack:
         start: int = 0,
         end: Optional[int] = None,
     ) -> int:
-        """按已播放毫秒数返回帧序号；loop=False 且播放完时返回 count。
-
-        ``loop=True`` 时可传 ``start`` / ``end``（闭区间）只循环其中一段帧，
-        用于安静模式下维持动作中段的稳定片段。
-        """
+        """按已播放毫秒数返回帧序号；loop=False 且播放完时返回 count。"""
         if elapsed_ms < 0:
             elapsed_ms = 0
         if end is None:
@@ -97,6 +77,8 @@ class FramePack:
         if start < 0 or end < start or end >= self.count:
             raise ValueError("循环帧范围无效：%s..%s（共 %d 帧）" % (start, end, self.count))
         if loop:
+            if start == end:
+                return start
             first_ms = self._ends[start - 1] if start > 0 else 0
             last_ms = self._ends[end]
             span_ms = last_ms - first_ms
@@ -105,8 +87,37 @@ class FramePack:
             if idx < start:
                 return start
             return idx if idx <= end else end
+        return bisect.bisect_right(self._ends, elapsed_ms)
+
+    def next_frame_delay_ms(
+        self,
+        elapsed_ms: int,
+        loop: bool,
+        start: int = 0,
+        end: Optional[int] = None,
+    ) -> Optional[int]:
+        """距离下一帧切换还剩多少毫秒；单帧静止循环返回 None（无需定时唤醒）。"""
+        if elapsed_ms < 0:
+            elapsed_ms = 0
+        if end is None:
+            end = self.count - 1
+        if loop:
+            if start == end:
+                return None
+            first_ms = self._ends[start - 1] if start > 0 else 0
+            last_ms = self._ends[end]
+            span_ms = last_ms - first_ms
+            t = first_ms + (elapsed_ms % span_ms)
+            idx = bisect.bisect_right(self._ends, t)
+            if idx < start:
+                idx = start
+            elif idx > end:
+                idx = end
+            return max(10, self._ends[idx] - t)
         idx = bisect.bisect_right(self._ends, elapsed_ms)
-        return idx
+        if idx >= self.count:
+            return 10
+        return max(10, self._ends[idx] - elapsed_ms)
 
 
 def load_pack(path: Path, key: Optional[str] = None) -> FramePack:
@@ -142,28 +153,97 @@ def load_pack(path: Path, key: Optional[str] = None) -> FramePack:
 
 
 class FrameCache:
-    """按 key 懒加载帧包，LRU 缓存；idle 帧包常驻不淘汰。"""
+    """按 key 懒加载帧包，线程安全 LRU 缓存，支持后台预加载与损坏隔离；idle 常驻不淘汰。"""
 
     def __init__(self, catalog: ActionCatalog, assets_dir: Path, max_items: int = 4) -> None:
         self._catalog = catalog
         self._assets_dir = Path(assets_dir)
         self._max_items = max(2, int(max_items))
         self._packs: "OrderedDict[str, FramePack]" = OrderedDict()
+        self._broken: set[str] = set()
+        self._inflight: set[str] = set()
+        self._lock = threading.Lock()
+        self._executor: Optional[ThreadPoolExecutor] = None
+
+    def has(self, key: str) -> bool:
+        with self._lock:
+            return key in self._packs
+
+    @property
+    def broken_keys(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(self._broken)
+
+    def mark_broken(self, key: str) -> None:
+        with self._lock:
+            self._broken.add(key)
+
+    def is_broken(self, key: str) -> bool:
+        with self._lock:
+            return key in self._broken
 
     def get(self, key: str) -> FramePack:
-        pack = self._packs.get(key)
-        if pack is not None:
-            self._packs.move_to_end(key)
-            return pack
+        with self._lock:
+            pack = self._packs.get(key)
+            if pack is not None:
+                self._packs.move_to_end(key)
+                return pack
         action = self._catalog.get(key)
         if action is None:
             raise KeyError("未知动作：%s" % key)
-        pack = load_pack(self._assets_dir / action.file, key)
-        self._packs[key] = pack
-        self._evict()
-        return pack
+        try:
+            pack = load_pack(self._assets_dir / action.file, key)
+        except Exception:
+            self.mark_broken(key)
+            raise
+        with self._lock:
+            self._packs[key] = pack
+            self._packs.move_to_end(key)
+            self._evict_locked()
+            return pack
 
-    def _evict(self) -> None:
+    def preload_async(
+        self,
+        key: str,
+        on_done: Optional[Callable[[str, bool], None]] = None,
+    ) -> bool:
+        """在后台单线程预加载指定动作；已在缓存、已损坏或正在加载时直接返回 False。"""
+        with self._lock:
+            if key in self._packs or key in self._broken or key in self._inflight:
+                return False
+            if self._catalog.get(key) is None:
+                return False
+            self._inflight.add(key)
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="xiaobo-loader")
+            executor = self._executor
+
+        def _worker() -> None:
+            ok = False
+            try:
+                self.get(key)
+                ok = True
+            except Exception:  # noqa: BLE001 - 损坏已由 get() 记录到 _broken
+                ok = False
+            finally:
+                with self._lock:
+                    self._inflight.discard(key)
+                if on_done is not None:
+                    try:
+                        on_done(key, ok)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        executor.submit(_worker)
+        return True
+
+    def evict_non_idle(self) -> None:
+        """隐藏到托盘时释放非 idle 帧包，回收后台内存。"""
+        with self._lock:
+            for k in [k for k in self._packs if k != IDLE_KEY]:
+                del self._packs[k]
+
+    def _evict_locked(self) -> None:
         while len(self._packs) > self._max_items:
             victim = None
             for k in self._packs:
@@ -175,7 +255,16 @@ class FrameCache:
             del self._packs[victim]
 
     def loaded_keys(self) -> tuple[str, ...]:
-        return tuple(self._packs.keys())
+        with self._lock:
+            return tuple(self._packs.keys())
 
     def clear(self) -> None:
-        self._packs.clear()
+        with self._lock:
+            self._packs.clear()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            ex = self._executor
+            self._executor = None
+        if ex is not None:
+            ex.shutdown(wait=False, cancel_futures=True)

@@ -1,4 +1,4 @@
-"""设置保存：窗口位置与「始终置顶」存在 %APPDATA%\\XiaoboPet\\config.json。"""
+"""设置保存：窗口位置与用户偏好存在 %APPDATA%\\XiaoboPet\\config.json（Schema v2，兼容 v1）。"""
 
 from __future__ import annotations
 
@@ -6,13 +6,20 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Any, Dict, Tuple
 
+from .actions import QUIET_LOOP_RANGES
 from .render import HEIGHT, WIDTH
 
 APP_DIR_NAME = "XiaoboPet"
+CONFIG_VERSION = 2
 MARGIN_RIGHT = 24
 MARGIN_BOTTOM = 8
+
+VALID_OPACITIES = (50, 75, 100)
+VALID_SCALES = (75, 100, 125)
+VALID_FREQUENCIES = ("quiet", "normal", "active")
+VALID_REMINDERS = (0, 45, 60)
 
 Bounds = Tuple[int, int, int, int]  # (x, y, width, height)
 
@@ -23,19 +30,35 @@ def default_config_dir() -> Path:
     return root / APP_DIR_NAME
 
 
-def default_position(work_area: Bounds) -> Tuple[int, int]:
+def scaled_size(scale: int) -> Tuple[int, int]:
+    s = scale if scale in VALID_SCALES else 100
+    return (max(1, int(round(WIDTH * s / 100.0))), max(1, int(round(HEIGHT * s / 100.0))))
+
+
+def default_position(work_area: Bounds, width: int = WIDTH, height: int = HEIGHT) -> Tuple[int, int]:
     """主屏工作区右下角，留出边距避免贴着任务栏。"""
     wx, wy, ww, wh = work_area
-    return (int(round(wx + ww - WIDTH - MARGIN_RIGHT)), int(round(wy + wh - HEIGHT - MARGIN_BOTTOM)))
+    return (
+        int(round(wx + ww - width - MARGIN_RIGHT)),
+        int(round(wy + wh - height - MARGIN_BOTTOM)),
+    )
 
 
-def clamp_position(x: float, y: float, virtual: Bounds) -> Tuple[int, int]:
-    """把窗口限制在虚拟桌面范围内，至少留出 64 点宽度和 48 点高度可抓取。"""
-    vx, vy, vw, vh = virtual
-    min_x = vx - WIDTH + 64
-    max_x = vx + vw - 64
+def clamp_position(
+    x: float,
+    y: float,
+    bounds: Bounds,
+    width: int = WIDTH,
+    height: int = HEIGHT,
+) -> Tuple[int, int]:
+    """把窗口限制在目标区域范围内，至少留出可抓取区域。"""
+    vx, vy, vw, vh = bounds
+    margin_x = min(64, max(24, width // 3))
+    margin_y = min(48, max(24, height // 4))
+    min_x = vx - width + margin_x
+    max_x = vx + vw - margin_x
     min_y = vy
-    max_y = vy + vh - 48
+    max_y = vy + vh - margin_y
     if max_x < min_x:
         max_x = min_x
     if max_y < min_y:
@@ -43,28 +66,54 @@ def clamp_position(x: float, y: float, virtual: Bounds) -> Tuple[int, int]:
     return (int(round(max(min_x, min(max_x, x)))), int(round(max(min_y, min(max_y, y)))))
 
 
-def position_visible(x: int, y: int, virtual: Bounds) -> bool:
+def position_visible(
+    x: int,
+    y: int,
+    bounds: Bounds,
+    width: int = WIDTH,
+    height: int = HEIGHT,
+) -> bool:
     """保存的位置是否仍与桌面有足够的交集。"""
-    vx, vy, vw, vh = virtual
+    vx, vy, vw, vh = bounds
     return (
-        x + WIDTH > vx + 40
+        x + width > vx + 40
         and x < vx + vw - 40
-        and y + 80 > vy
+        and y + min(80, height) > vy
         and y < vy + vh - 40
     )
 
 
-def default_state(work_area: Bounds) -> Dict[str, object]:
+def default_state(work_area: Bounds) -> Dict[str, Any]:
     x, y = default_position(work_area)
-    return {"x": x, "y": y, "always_on_top": True}
+    return {
+        "version": CONFIG_VERSION,
+        "x": x,
+        "y": y,
+        "always_on_top": True,
+        "quiet_key": "",
+        "opacity": 100,
+        "scale": 100,
+        "frequency": "normal",
+        "show_bubbles": True,
+        "click_through": False,
+        "auto_hide_fullscreen": True,
+        "reminder_minutes": 0,
+        "first_run_done": False,
+        "hide_tip_shown": False,
+    }
+
+
+def _bool_or(raw: Dict[str, Any], key: str, default: bool) -> bool:
+    val = raw.get(key)
+    return val if isinstance(val, bool) else default
 
 
 def load_state(
     path: Path,
     work_area: Bounds,
     virtual: Bounds,
-) -> Dict[str, object]:
-    """读取配置；文件缺失/损坏/位置跑出屏幕时回到默认位置（保留置顶偏好）。"""
+) -> Dict[str, Any]:
+    """读取配置；文件缺失/损坏/位置跑出屏幕时回到默认位置（保留合法偏好）。"""
     base = default_state(work_area)
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -72,8 +121,36 @@ def load_state(
         return base
     if not isinstance(raw, dict):
         return base
-    top = raw.get("always_on_top")
-    top_ok = top if isinstance(top, bool) else base["always_on_top"]
+
+    state = dict(base)
+    state["always_on_top"] = _bool_or(raw, "always_on_top", True)
+    state["show_bubbles"] = _bool_or(raw, "show_bubbles", True)
+    state["click_through"] = _bool_or(raw, "click_through", False)
+    state["auto_hide_fullscreen"] = _bool_or(raw, "auto_hide_fullscreen", True)
+    state["first_run_done"] = _bool_or(raw, "first_run_done", False)
+    state["hide_tip_shown"] = _bool_or(raw, "hide_tip_shown", False)
+
+    quiet_key = raw.get("quiet_key")
+    if isinstance(quiet_key, str) and (quiet_key == "" or quiet_key in QUIET_LOOP_RANGES):
+        state["quiet_key"] = quiet_key
+
+    opacity = raw.get("opacity")
+    if isinstance(opacity, int) and not isinstance(opacity, bool) and opacity in VALID_OPACITIES:
+        state["opacity"] = opacity
+
+    scale = raw.get("scale")
+    if isinstance(scale, int) and not isinstance(scale, bool) and scale in VALID_SCALES:
+        state["scale"] = scale
+
+    freq = raw.get("frequency")
+    if isinstance(freq, str) and freq in VALID_FREQUENCIES:
+        state["frequency"] = freq
+
+    rem = raw.get("reminder_minutes")
+    if isinstance(rem, int) and not isinstance(rem, bool) and rem in VALID_REMINDERS:
+        state["reminder_minutes"] = rem
+
+    w, h = scaled_size(state["scale"])
     x = raw.get("x")
     y = raw.get("y")
     if (
@@ -83,18 +160,35 @@ def load_state(
         and isinstance(y, (int, float))
         and not isinstance(y, bool)
         and math.isfinite(y)
-        and position_visible(int(x), int(y), virtual)
+        and position_visible(int(x), int(y), virtual, width=w, height=h)
     ):
-        cx, cy = clamp_position(x, y, virtual)
-        return {"x": cx, "y": cy, "always_on_top": top_ok}
-    base["always_on_top"] = top_ok
-    return base
+        cx, cy = clamp_position(x, y, virtual, width=w, height=h)
+        state["x"] = cx
+        state["y"] = cy
+    else:
+        dx, dy = default_position(work_area, width=w, height=h)
+        state["x"] = dx
+        state["y"] = dy
+    return state
 
 
-def save_state(path: Path, x: int, y: int, always_on_top: bool) -> bool:
+def save_state(
+    path: Path,
+    x: int,
+    y: int,
+    always_on_top: bool,
+    extra: Dict[str, Any] | None = None,
+) -> bool:
     """原子写入配置；失败返回 False（不影响桌宠继续运行）。"""
     path = Path(path)
-    data = {"x": int(x), "y": int(y), "always_on_top": bool(always_on_top)}
+    data: Dict[str, Any] = {
+        "version": CONFIG_VERSION,
+        "x": int(x),
+        "y": int(y),
+        "always_on_top": bool(always_on_top),
+    }
+    if extra:
+        data.update(extra)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")

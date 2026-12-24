@@ -1,30 +1,30 @@
-"""开机自动启动：在用户的「启动」文件夹里创建或删除「小波桌宠.lnk」。"""
+"""开机自动启动：通过 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 管理。
+
+不再调用 PowerShell 创建 .lnk 快捷方式，避免触发安全软件对
+`powershell -ExecutionPolicy Bypass -EncodedCommand` 的误报拦截和主线程阻塞。
+启用或关闭时会顺带清理历史遗留的 Startup 文件夹快捷方式。
+"""
 
 from __future__ import annotations
 
-import base64
 import os
-import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
 
-SHORTCUT_NAME = "小波桌宠.lnk"
-_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+try:
+    import winreg
+except ImportError:  # pragma: no cover - 非 Windows 环境兜底
+    winreg = None  # type: ignore[assignment]
+
+RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+VALUE_NAME = "XiaoboPet"
+LEGACY_SHORTCUT_NAME = "小波桌宠.lnk"
 
 
-def startup_dir() -> Path:
+def legacy_shortcut_path() -> Path:
     appdata = os.environ.get("APPDATA")
     root = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
-    return root / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-
-
-def shortcut_path() -> Path:
-    return startup_dir() / SHORTCUT_NAME
-
-
-def is_enabled() -> bool:
-    return shortcut_path().exists()
+    return root / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / LEGACY_SHORTCUT_NAME
 
 
 def launcher_exe() -> str:
@@ -40,111 +40,60 @@ def launcher_exe() -> str:
     return "pythonw.exe"
 
 
-def _ps_quote(value: str) -> str:
-    return "'" + str(value).replace("'", "''") + "'"
+def build_command(app_dir: Path) -> str:
+    """生成写入注册表 Run 键的启动命令行。"""
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).resolve()
+        return '"%s"' % exe
+    app_dir = Path(app_dir).resolve()
+    script = app_dir / "xiaobo_pet.pyw"
+    if not script.exists():
+        raise FileNotFoundError("找不到启动脚本：%s" % script)
+    return '"%s" "%s"' % (launcher_exe(), script)
 
 
-def build_create_script(
-    lnk: Path,
-    exe: str,
-    script: Optional[Path],
-    workdir: Path,
-    icon: Path,
-) -> str:
-    """生成创建快捷方式的 PowerShell 脚本；``script`` 为 None 时不带启动参数（直接启动 exe）。"""
-    parts = [
-        "$ErrorActionPreference = 'Stop'",
-        "$ws = New-Object -ComObject WScript.Shell",
-        "$sc = $ws.CreateShortcut(%s)" % _ps_quote(lnk),
-        "$sc.TargetPath = %s" % _ps_quote(exe),
-    ]
-    if script is not None:
-        parts.append("$sc.Arguments = %s" % _ps_quote('"%s"' % script))
-    parts.extend(
-        [
-            "$sc.WorkingDirectory = %s" % _ps_quote(workdir),
-            "$sc.IconLocation = %s" % _ps_quote("%s,0" % icon),
-            "$sc.Description = '小波桌宠'",
-            "$sc.Save()",
-        ]
-    )
-    return "; ".join(parts)
-
-
-def encode_command(script: str) -> str:
-    """把 PowerShell 脚本编码成 -EncodedCommand 用的 Base64（UTF-16LE）。
-
-    Windows PowerShell 5.1 解析 -Command 时按系统 ANSI 代码页处理命令行，
-    中文快捷方式名「小波桌宠.lnk」会被转成 ???? 导致保存失败；
-    改用 -EncodedCommand 后脚本内容不再经过代码页转换。
-    """
-    return base64.b64encode(script.encode("utf-16le")).decode("ascii")
-
-
-def _run_powershell(script: str) -> bool:
-    try:
-        result = subprocess.run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-EncodedCommand",
-                encode_command(script),
-            ],
-            capture_output=True,
-            timeout=25,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        return result.returncode == 0
-    except (OSError, subprocess.SubprocessError):
+def is_enabled() -> bool:
+    if winreg is None:
         return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, VALUE_NAME)
+            return bool(val)
+    except OSError:
+        return False
+
+
+def _cleanup_legacy_shortcut() -> None:
+    try:
+        lnk = legacy_shortcut_path()
+        if lnk.exists():
+            lnk.unlink()
+    except OSError:
+        pass
 
 
 def set_enabled(enabled: bool, app_dir: Path) -> bool:
-    """创建或删除启动快捷方式；返回是否成功。"""
-    lnk = shortcut_path()
+    """写入或删除当前用户开机自启注册表项；返回是否成功。"""
+    if winreg is None:
+        return False
+    _cleanup_legacy_shortcut()
     if not enabled:
         try:
-            if lnk.exists():
-                lnk.unlink()
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                try:
+                    winreg.DeleteValue(key, VALUE_NAME)
+                except FileNotFoundError:
+                    pass
             return True
         except OSError:
             return False
-    if getattr(sys, "frozen", False):
-        # 打包成 exe：快捷方式直接指向 exe，不带脚本参数，图标用 exe 自带的图标
-        exe = Path(sys.executable).resolve()
-        script_arg: Optional[Path] = None
-        workdir = exe.parent
-        target = str(exe)
-        icon = exe
-    else:
-        app_dir = Path(app_dir).resolve()
-        script = app_dir / "xiaobo_pet.pyw"
-        icon = app_dir / "assets" / "xiaobo.ico"
-        if not script.exists():
-            return False
-        script_arg = script
-        workdir = app_dir
-        target = launcher_exe()
-    # WScript.Shell 的 Save() 在非中文系统代码页下存不了含中文的文件名（会变成 ????），
-    # 所以先用纯 ASCII 临时名创建快捷方式，再用 Python 的 Unicode 文件 API 改名。
-    tmp_lnk = lnk.with_name("xiaobo_pet_%d.lnk" % os.getpid())
-    ps = build_create_script(tmp_lnk, target, script_arg, workdir, icon)
-    if not _run_powershell(ps):
-        _remove_quietly(tmp_lnk)
+    try:
+        cmd = build_command(app_dir)
+    except OSError:
         return False
     try:
-        os.replace(tmp_lnk, lnk)
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, VALUE_NAME, 0, winreg.REG_SZ, cmd)
+        return True
     except OSError:
-        _remove_quietly(tmp_lnk)
         return False
-    return lnk.exists()
-
-
-def _remove_quietly(path: Path) -> None:
-    try:
-        path.unlink()
-    except OSError:
-        pass

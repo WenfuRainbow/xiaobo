@@ -7,37 +7,28 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional
 
-# 右键菜单里的分组（保持素材编号顺序，键必须覆盖全部动作）
+# 按用户心智重组的右键菜单分组（键必须覆盖全部 24 条动作）
 GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("基础", ("idle", "sleep-wake")),
     (
-        "日常小动作",
-        (
-            "meow",
-            "paw-wave",
-            "stretch",
-            "wash-face",
-            "head-tilt",
-            "kneading",
-            "roll-over",
-            "pounce-play",
-            "yawn",
-            "shake-head",
-        ),
+        "卖萌日常",
+        ("meow", "head-tilt", "kneading", "wash-face", "scratch-ear", "airplane-ears"),
     ),
     (
-        "其他动作",
-        ("making", "milestone", "waking", "working", "connecting", "waiting"),
+        "慵懒休息",
+        ("idle", "stretch", "yawn", "sleep-wake", "loaf-rest", "waking"),
     ),
     (
-        "新增动作",
-        ("scratch-ear", "sniff-camera", "reach-paw", "chase-tail", "loaf-rest", "airplane-ears"),
+        "元气互动",
+        ("paw-wave", "roll-over", "pounce-play", "shake-head", "chase-tail", "sniff-camera", "reach-paw"),
+    ),
+    (
+        "工作陪伴",
+        ("working", "making", "milestone", "connecting", "waiting"),
     ),
 )
 
-# 挂机时自动随机的动作：只挑安静、自然、不带道具和镜头突变的日常动作。
-# 其余动作（道具/剧情类、镜头贴脸、大动作互动）只能从「手动触发动作」菜单触发。
-# 注意：这里按动作编号升序排列。
+# 挂机时自动随机的动作：安静、自然、不带道具和镜头突变。
+# 注：waking（醒来）移出独立随机池，改为在 sleep-wake（打盹）结束后自然衔接。
 AMBIENT_KEYS: tuple[str, ...] = (
     "meow",
     "stretch",
@@ -46,23 +37,21 @@ AMBIENT_KEYS: tuple[str, ...] = (
     "kneading",
     "yawn",
     "sleep-wake",
-    "waking",
     "scratch-ear",
     "loaf-rest",
     "airplane-ears",
 )
 
+# 鼠标悬停微交互动作候选
+HOVER_KEYS: tuple[str, ...] = ("head-tilt", "sniff-camera")
+
 EXPECTED_ACTION_COUNT = 24
 IDLE_KEY = "idle"
 
-# 安静模式可维持的持续动作：(key, 菜单标签, 循环帧范围)。
-# 帧范围为闭区间 [start, end]，取动作中段姿态最稳定的片段做循环，
-# 避开每个视频开头的预备和结尾的收势，让安静模式下一直保持同一个状态。
-# 打盹 / 趴下休息用单帧静止：闭眼或眯眼时眼周细微抖动在短循环里会被放大成
-# 「眼睛一直抽搐」，固定一帧可以彻底避免；忙一会儿保留敲键盘的循环。
+# 安静模式可维持的持续动作：(key, 菜单标签, 循环帧范围闭区间)。
 QUIET_ACTIONS: tuple[tuple[str, str, tuple[int, int]], ...] = (
     ("idle", "端坐", (0, 95)),
-    ("working", "忙一会儿", (45, 53)),
+    ("working", "忙一会儿", (42, 60)),
     ("sleep-wake", "打盹", (55, 55)),
     ("loaf-rest", "趴下休息", (55, 55)),
 )
@@ -88,10 +77,10 @@ class Action:
 
     @property
     def menu_label(self) -> str:
-        """菜单里显示的标签，例如「01 端坐（待机）」。"""
+        """菜单里显示的标签（去掉内部开发编号）。"""
         if self.is_idle:
-            return "%02d %s（待机）" % (self.num, self.label)
-        return "%02d %s" % (self.num, self.label)
+            return "%s（待机）" % self.label
+        return self.label
 
 
 class ActionCatalog:

@@ -1,4 +1,4 @@
-"""小波桌宠主程序：把动作状态机、帧包、分层窗口、托盘与菜单串起来。"""
+"""小波桌宠主程序：把动作状态机、异步帧缓存、分层窗口、系统托盘与防打扰策略串起来。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import logging
 import logging.handlers
 import random
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from . import actions as actions_module
 from . import autostart
@@ -19,6 +19,10 @@ from .controller import Controller
 from .frames import FrameCache
 from .render import Composer, HEIGHT, WIDTH
 from .texts import (
+    BALLOON_CLICK_THROUGH_ON,
+    BALLOON_FIRST_HIDE,
+    BALLOON_FIRST_RUN,
+    BALLOON_TITLE,
     FLASH_ABOUT,
     FLASH_AUTOSTART_FAIL,
     FLASH_AUTOSTART_OFF,
@@ -31,14 +35,16 @@ from .texts import (
     FLASH_TOPMOST_ON,
     TRAY_TIP,
     TRAY_TIP_HIDDEN,
+    TRAY_TIP_LOCKED,
 )
 
-TIMER_ID = 1
-TIMER_INTERVAL_MS = 10
+TIMER_ANIM = 1
+TIMER_FULLSCREEN = 2
+FULLSCREEN_POLL_MS = 1500
 
 
 class XiaoboApp:
-    """独立的桌面宠物应用（不依赖 OpenCode 或其它应用）。"""
+    """独立的桌面宠物应用（低功耗事件驱动、不抢焦点、全屏退避、偏好持久化）。"""
 
     def __init__(
         self,
@@ -54,25 +60,61 @@ class XiaoboApp:
         self.cache = FrameCache(self.catalog, assets, max_items=4)
         self.bubbles = load_bubbles(assets)
         self.composer = Composer()
-        self.controller = Controller(self.catalog, rng)
 
         self.work_area = w32.get_work_area()
         self.virtual = w32.get_virtual_screen()
         self.config_dir = Path(config_dir) if config_dir else config_module.default_config_dir()
         self.config_file = self.config_dir / "config.json"
         state = config_module.load_state(self.config_file, self.work_area, self.virtual)
+
         self.always_on_top = bool(state["always_on_top"])
         self.x = int(state["x"])
         self.y = int(state["y"])
+        self.opacity = int(state["opacity"])
+        self.scale = int(state["scale"])
+        self.frequency = str(state["frequency"])
+        self.show_bubbles = bool(state["show_bubbles"])
+        self.click_through = bool(state["click_through"])
+        self.auto_hide_fullscreen = bool(state["auto_hide_fullscreen"])
+        self.reminder_minutes = int(state["reminder_minutes"])
+        self.first_run_done = bool(state["first_run_done"])
+        self.hide_tip_shown = bool(state["hide_tip_shown"])
+
+        self.controller = Controller(
+            self.catalog,
+            rng=rng,
+            frequency=self.frequency,
+            reminder_minutes=self.reminder_minutes,
+        )
 
         self.visible = True
-        self.pack = self.cache.get("idle")
-        self.frame_index = 0
-        self.frame_started_at = self.now()
+        self._auto_hidden_fullscreen = False
+        self._session_locked = False
+        self._dragging = False
+        self._pending_key: Optional[str] = None
+        self._pending_manual = False
+
+        now = self.now()
+        saved_quiet = str(state.get("quiet_key", ""))
+        if saved_quiet and saved_quiet in actions_module.QUIET_LOOP_RANGES:
+            try:
+                self.pack = self.cache.get(saved_quiet)
+                self.controller.set_quiet(True, now, saved_quiet)
+                self.frame_index = self.controller.quiet_loop_range[0]
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("恢复安静模式动作失败，回退端坐：%s", exc)
+                self.pack = self.cache.get("idle")
+                self.controller.start(now)
+                self.frame_index = 0
+        else:
+            self.pack = self.cache.get("idle")
+            self.controller.start(now)
+            self.frame_index = 0
+
+        self.frame_started_at = now
         self.action_bubble = ""
         self.flash_text = ""
         self.flash_until = 0
-        self.controller.start(self.frame_started_at)
         self.tray = None
 
         icon_path = str(assets / "xiaobo.ico")
@@ -84,39 +126,79 @@ class XiaoboApp:
             y=self.y,
             icon_path=icon_path,
             on_click=self.on_click,
+            on_drag_start=self.on_drag_start,
             on_drag_move=self.on_drag_move,
             on_drag_end=self.on_drag_end,
             on_timer=self.on_timer,
             on_right_click=self.on_right_click,
             on_tray_click=self.on_tray_click,
             on_tray_menu=self.on_tray_menu,
+            on_hover=self.on_hover,
+            on_hotkey=self.on_hotkey,
+            on_display_change=self.on_display_change,
+            on_taskbar_created=self.on_taskbar_created,
+            on_session_lock=self.on_session_lock,
+            on_pack_ready=self.on_pack_ready,
             on_destroy=self.on_destroy,
             on_error=self.on_error,
         )
+        self.window.set_opacity(self.opacity)
+        self.window.set_scale(self.scale)
         self.window.set_topmost(self.always_on_top)
+        if self.click_through:
+            self.window.set_click_through(True)
+        if not self.window.register_hotkey(
+            w32.HOTKEY_TOGGLE_ID, w32.MOD_CONTROL | w32.MOD_ALT | w32.MOD_NOREPEAT, w32.VK_X
+        ):
+            self.log.info("全局热键 Ctrl+Alt+X 注册失败（可能被其他程序占用）")
+
         try:
-            self.tray = w32.TrayIcon(self.window.hwnd, icon_path, TRAY_TIP)
+            self.tray = w32.TrayIcon(self.window.hwnd, icon_path, self._tray_tip())
         except Exception as exc:  # noqa: BLE001 - 托盘不可用时桌宠仍可运行
             self.tray = None
             self.log.warning("托盘图标创建失败：%s", exc)
-        self.window.set_timer(TIMER_ID, TIMER_INTERVAL_MS)
-        self._paint(self.frame_started_at)
-        self.window.show(activate=False)
 
-    # ---- 时间与绘制 ----
+        self._paint(now)
+        self.window.show(activate=False)
+        self._reschedule_timers(now)
+
+        if not self.first_run_done:
+            self.first_run_done = True
+            self._save_config()
+            if self.tray is not None:
+                self.tray.show_balloon(BALLOON_TITLE, BALLOON_FIRST_RUN)
+
+    # ---- 状态属性与工具 ----
 
     @property
     def quiet_mode(self) -> bool:
-        """安静模式：只存在本次运行，不写入配置；重启后恢复普通随机。"""
         return self.controller.quiet_mode
 
     @property
     def quiet_key(self) -> str:
-        """安静模式当前维持的持续动作 key；未开启时为空字符串。"""
         return self.controller.quiet_key if self.controller.quiet_mode else ""
+
+    def _tray_tip(self) -> str:
+        if not self.visible:
+            return TRAY_TIP_HIDDEN
+        if self.click_through:
+            return TRAY_TIP_LOCKED
+        return TRAY_TIP
+
+    def _update_tray_tip(self) -> None:
+        if self.tray is not None:
+            self.tray.set_tip(self._tray_tip())
+
+    def _is_rendering_active(self) -> bool:
+        return self.visible and not self._auto_hidden_fullscreen and not self._session_locked
 
     def now(self) -> int:
         return w32.now_ms()
+
+    def _loop_start_frame(self) -> int:
+        if self.controller.quiet_mode and self.controller.is_looping:
+            return self.controller.quiet_loop_range[0]
+        return 0
 
     def _flash(self, text: str, duration_ms: int, now: int) -> None:
         if text not in self.bubbles:
@@ -128,8 +210,10 @@ class XiaoboApp:
     def _paint(self, now: int) -> None:
         if self.flash_text and now < self.flash_until:
             shown = self.flash_text
-        else:
+        elif self.show_bubbles:
             shown = self.action_bubble
+        else:
+            shown = ""
         strip = self.bubbles.get(shown) if shown else None
         index = max(0, min(self.frame_index, self.pack.count - 1))
         buf = self.composer.compose(self.pack.frame(index), strip)
@@ -142,40 +226,185 @@ class XiaoboApp:
         self.action_bubble = action.bubble
 
     def _enter_quiet_loop(self, action, now: int, pack=None) -> None:
-        """切到安静模式的持续动作循环：不显示常驻气泡，保持安静。"""
+        """切到安静模式的持续动作循环：直接从循环起点帧开始，绝不闪第 0 帧。"""
         self.pack = pack if pack is not None else self.cache.get(action.key)
-        self.frame_index = 0
+        self.frame_index = self.controller.quiet_loop_range[0]
         self.frame_started_at = now
         self.action_bubble = ""
 
     def _finish_action(self, now: int) -> None:
-        self.controller.finish_action(now)
+        self.controller.finish_action(now, exclude_keys=self.cache.broken_keys)
         action = self.controller.current
-        self.pack = self.cache.get(action.key)
-        self.frame_index = 0
+        try:
+            self.pack = self.cache.get(action.key)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("回退动作加载失败 %s：%s", action.key, exc)
+            self.controller.reset_idle(now)
+            self.pack = self.cache.get(self.catalog.idle.key)
+            action = self.controller.current
+        self.frame_index = self._loop_start_frame()
         self.frame_started_at = now
         self.action_bubble = "" if self.controller.is_looping else action.bubble
 
-    # ---- 定时推进 ----
+    # ---- 动态单发定时（极低功耗） ----
 
-    def on_timer(self) -> None:
-        self.tick(self.now())
+    def _reschedule_timers(self, now: int) -> None:
+        if not self._is_rendering_active():
+            self.window.kill_timer(TIMER_ANIM)
+        else:
+            delay = self._compute_next_delay_ms(now)
+            if delay is None:
+                self.window.kill_timer(TIMER_ANIM)
+            else:
+                self.window.set_timer(TIMER_ANIM, delay)
+
+        if self.visible and not self._session_locked and self.auto_hide_fullscreen:
+            self.window.set_timer(TIMER_FULLSCREEN, FULLSCREEN_POLL_MS)
+        else:
+            self.window.kill_timer(TIMER_FULLSCREEN)
+
+    def _compute_next_delay_ms(self, now: int) -> Optional[int]:
+        delays = []
+        if self.flash_text and now < self.flash_until:
+            delays.append(max(10, self.flash_until - now))
+        if self.controller.is_looping:
+            if self.controller.quiet_mode:
+                start, end = self.controller.quiet_loop_range
+            else:
+                start, end = 0, self.pack.count - 1
+            frame_delay = self.pack.next_frame_delay_ms(
+                now - self.frame_started_at, loop=True, start=start, end=end
+            )
+            if frame_delay is not None:
+                delays.append(frame_delay)
+        else:
+            frame_delay = self.pack.next_frame_delay_ms(now - self.frame_started_at, loop=False)
+            if frame_delay is not None:
+                delays.append(frame_delay)
+
+        if self.controller.is_idle and not self.quiet_mode and not self._dragging:
+            delays.append(max(10, self.controller.next_random_at - now))
+        if self.controller.reminder_minutes > 0 and self.controller.next_reminder_at > 0:
+            delays.append(max(10, self.controller.next_reminder_at - now))
+        return min(delays) if delays else None
+
+    # ---- 定时推进与异步加载 ----
+
+    def on_timer(self, timer_id: int = TIMER_ANIM) -> None:
+        now = self.now()
+        if timer_id == TIMER_FULLSCREEN:
+            self._check_fullscreen(now)
+            return
+        self.tick(now)
+
+    def _check_fullscreen(self, now: int) -> None:
+        if not self.visible or self._session_locked or not self.auto_hide_fullscreen:
+            return
+        fs = w32.is_fullscreen_app_active()
+        if fs and not self._auto_hidden_fullscreen:
+            self._auto_hidden_fullscreen = True
+            self.window.hide()
+            self.window.kill_timer(TIMER_ANIM)
+        elif not fs and self._auto_hidden_fullscreen:
+            self._auto_hidden_fullscreen = False
+            self._paint(now)
+            self.window.show(activate=False)
+            self._reschedule_timers(now)
+
+    def _start_or_preload(self, key: str, now: int, manual: bool) -> bool:
+        """命中缓存时同步切换；未命中时后台异步加载，不卡主线程。"""
+        if self.cache.is_broken(key):
+            return False
+        if self.cache.has(key):
+            return self._apply_loaded_action(key, now, manual)
+        self._pending_key = key
+        self._pending_manual = manual
+        started = self.cache.preload_async(key, on_done=self._on_async_load_done)
+        if not started and self.cache.has(key):
+            self._pending_key = None
+            return self._apply_loaded_action(key, now, manual)
+        return False
+
+    def _on_async_load_done(self, _key: str, _ok: bool) -> None:
+        self.window.post_pack_ready()
+
+    def on_pack_ready(self) -> None:
+        key = self._pending_key
+        manual = self._pending_manual
+        self._pending_key = None
+        if not key or not self._is_rendering_active():
+            return
+        now = self.now()
+        if self.cache.has(key):
+            self._apply_loaded_action(key, now, manual)
+        else:
+            self.controller.postpone_random(now)
+            self._reschedule_timers(now)
+
+    def _apply_loaded_action(self, key: str, now: int, manual: bool) -> bool:
+        try:
+            pack = self.cache.get(key)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("加载动作帧包失败 %s：%s", key, exc)
+            self.controller.postpone_random(now)
+            return False
+        action = self.controller.trigger(key, now)
+        self.flash_text = ""
+        if action.is_idle:
+            self.pack = pack
+            self.frame_index = self._loop_start_frame()
+            self.frame_started_at = now
+            self.action_bubble = ""
+            if manual:
+                self._flash(FLASH_IDLE, 1600, now)
+        else:
+            self._enter_action(action, now, pack=pack)
+        if self._is_rendering_active():
+            self._paint(now)
+            self._reschedule_timers(now)
+        return True
 
     def tick(self, now: int) -> None:
-        """推进动画与随机调度；每 10ms 由窗口定时器调用一次（测试可直接调用）。"""
-        if not self.visible:
+        """推进动画、随机调度与久坐提醒（测试可直接调用）。"""
+        if not self._is_rendering_active():
             return
         changed = False
         if self.flash_text and now >= self.flash_until:
             self.flash_text = ""
             changed = True
-        if self.controller.is_idle and now >= self.controller.next_random_at and not self.quiet_mode:
-            # 先加载帧包再切换状态，加载期间画面仍是端坐，不会出现状态与画面不一致
-            action = self.controller.pick_random()
-            pack = self.cache.get(action.key)
-            action = self.controller.trigger_random(now, action=action)
-            self._enter_action(action, now, pack=pack)
-            changed = True
+
+        # 久坐伸懒腰提醒
+        if self.controller.is_reminder_due(now) and not self._dragging:
+            self.controller.schedule_next_reminder(now)
+            if not self.cache.is_broken("stretch"):
+                try:
+                    pack = self.cache.get("stretch")
+                    action = self.controller.trigger("stretch", now)
+                    self._enter_action(action, now, pack=pack)
+                    changed = True
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning("久坐提醒动作加载失败：%s", exc)
+
+        # 自动随机动作
+        if (
+            self.controller.is_idle
+            and now >= self.controller.next_random_at
+            and not self.quiet_mode
+            and not self._dragging
+        ):
+            action = self.controller.pick_random(exclude_keys=self.cache.broken_keys)
+            if not action.is_idle:
+                try:
+                    pack = self.cache.get(action.key)
+                    action = self.controller.trigger_random(now, action=action)
+                    self._enter_action(action, now, pack=pack)
+                    changed = True
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning("随机动作加载失败 %s：%s", action.key, exc)
+                    self.controller.postpone_random(now)
+            else:
+                self.controller.postpone_random(now)
+
         if self.controller.is_looping:
             if self.controller.quiet_mode:
                 start, end = self.controller.quiet_loop_range
@@ -192,71 +421,140 @@ class XiaoboApp:
             if index >= self.pack.count:
                 self._finish_action(now)
                 self._paint(now)
+                self._reschedule_timers(now)
                 return
             if index != self.frame_index:
                 self.frame_index = index
                 changed = True
         if changed:
             self._paint(now)
+        self._reschedule_timers(now)
 
     # ---- 动作触发 ----
 
     def trigger(self, key: str, now: Optional[int] = None, manual: bool = True):
-        """手动触发指定动作（右键菜单「手动触发动作」里的 24 项）。"""
+        """手动触发指定动作（24 项全部支持）。"""
         current = self.now() if now is None else now
         if not self.visible:
             self.show(current)
-        # 先加载帧包，再切换状态机：首次切换大动作的加载耗时不会让“状态已变、画面未变”
-        pack = self.cache.get(key)
+        try:
+            pack = self.cache.get(key)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("手动触发动作失败 %s：%s", key, exc)
+            return self.controller.current
         action = self.controller.trigger(key, current)
         self.flash_text = ""
         if action.is_idle:
             self.pack = pack
-            self.frame_index = 0
+            self.frame_index = self._loop_start_frame()
             self.frame_started_at = current
             self.action_bubble = ""
             if manual:
                 self._flash(FLASH_IDLE, 1600, current)
         else:
             self._enter_action(action, current, pack=pack)
-        if self.visible:
+        if self._is_rendering_active():
             self._paint(current)
+            self._reschedule_timers(current)
         return action
 
     def trigger_random(self, now: Optional[int] = None):
-        """立刻随机表演一个动作（左键点击、菜单「随机」、随机计时到点）。"""
+        """立刻随机表演一个动作。"""
         current = self.now() if now is None else now
         if not self.visible:
             self.show(current)
-        # 先选动作并加载帧包，再写入状态机
-        action = self.controller.pick_random()
-        pack = self.cache.get(action.key)
+        action = self.controller.pick_random(exclude_keys=self.cache.broken_keys)
+        if action.is_idle:
+            return self.controller.current
+        try:
+            pack = self.cache.get(action.key)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("随机动作加载失败 %s：%s", action.key, exc)
+            self.controller.postpone_random(current)
+            return self.controller.current
         action = self.controller.trigger_random(current, action=action)
         self.flash_text = ""
         self._enter_action(action, current, pack=pack)
-        if self.visible:
+        if self._is_rendering_active():
             self._paint(current)
+            self._reschedule_timers(current)
         return action
 
-    # ---- 鼠标与托盘回调 ----
+    # ---- 鼠标、系统事件与托盘回调 ----
 
     def on_click(self) -> None:
-        if self.visible:
+        if self.visible and not self.click_through:
             self.trigger_random()
 
+    def on_hover(self) -> None:
+        if not self._is_rendering_active() or self.click_through or self._dragging:
+            return
+        now = self.now()
+        action = self.controller.pick_hover_action(now, exclude_keys=self.cache.broken_keys)
+        if action is not None:
+            self._start_or_preload(action.key, now, manual=False)
+
+    def on_drag_start(self) -> None:
+        self._dragging = True
+
     def on_drag_move(self, x: int, y: int) -> None:
-        cx, cy = config_module.clamp_position(x, y, self.virtual)
+        w, h = config_module.scaled_size(self.scale)
+        mon = w32.get_monitor_work_area(x + w // 2, y + h // 2)
+        cx, cy = config_module.clamp_position(x, y, mon, width=w, height=h)
         self.window.move_to(cx, cy)
         self.x, self.y = cx, cy
 
     def on_drag_end(self, x: int, y: int) -> None:
+        self._dragging = False
         self.x, self.y = int(x), int(y)
         self._save_config()
+        self._reschedule_timers(self.now())
+
+    def on_display_change(self) -> None:
+        self.work_area = w32.get_work_area()
+        self.virtual = w32.get_virtual_screen()
+        w, h = config_module.scaled_size(self.scale)
+        if not config_module.position_visible(self.x, self.y, self.virtual, width=w, height=h):
+            nx, ny = config_module.default_position(self.work_area, width=w, height=h)
+        else:
+            mon = w32.get_monitor_work_area(self.x + w // 2, self.y + h // 2)
+            nx, ny = config_module.clamp_position(self.x, self.y, mon, width=w, height=h)
+        if (nx, ny) != (self.x, self.y):
+            self.x, self.y = nx, ny
+            self.window.move_to(nx, ny)
+            self._save_config()
+
+    def on_taskbar_created(self) -> None:
+        if self.tray is not None:
+            self.tray.recreate()
+
+    def on_session_lock(self, locked: bool) -> None:
+        self._session_locked = bool(locked)
+        now = self.now()
+        if not locked and self._is_rendering_active():
+            self.frame_started_at = now
+            self._paint(now)
+        self._reschedule_timers(now)
+
+    def on_hotkey(self, hotkey_id: int) -> None:
+        if hotkey_id == w32.HOTKEY_TOGGLE_ID:
+            self.toggle_visible()
+
+    def _menu_kwargs(self) -> Dict[str, Any]:
+        return {
+            "opacity": self.opacity,
+            "scale": self.scale,
+            "frequency": self.frequency,
+            "show_bubbles": self.show_bubbles,
+            "click_through": self.click_through,
+            "auto_hide_fullscreen": self.auto_hide_fullscreen,
+            "reminder_minutes": self.reminder_minutes,
+        }
 
     def on_right_click(self) -> None:
         x, y = w32.cursor_pos()
         entries = menu_model.build_pet_menu(
-            self.catalog, self.always_on_top, autostart.is_enabled(), self.quiet_key
+            self.catalog, self.always_on_top, autostart.is_enabled(), self.quiet_key, **self._menu_kwargs()
         )
         cmd = self._popup(entries, x, y)
         if cmd:
@@ -268,7 +566,12 @@ class XiaoboApp:
     def on_tray_menu(self) -> None:
         x, y = w32.cursor_pos()
         entries = menu_model.build_tray_menu(
-            self.catalog, self.always_on_top, autostart.is_enabled(), self.visible, self.quiet_key
+            self.catalog,
+            self.always_on_top,
+            autostart.is_enabled(),
+            self.visible,
+            self.quiet_key,
+            **self._menu_kwargs(),
         )
         cmd = self._popup(entries, x, y)
         if cmd:
@@ -305,29 +608,36 @@ class XiaoboApp:
         current = self.now() if now is None else now
         self.controller.reset_idle(current)
         self.pack = self.cache.get(self.controller.current.key)
-        self.frame_index = 0
+        self.frame_index = self._loop_start_frame()
         self.frame_started_at = current
         self.action_bubble = ""
         self.flash_text = ""
         self.visible = False
+        self._auto_hidden_fullscreen = False
         self.window.hide()
-        if self.tray is not None:
-            self.tray.set_tip(TRAY_TIP_HIDDEN)
+        self._reschedule_timers(current)
+        self.cache.evict_non_idle()
+        self._update_tray_tip()
+        if not self.hide_tip_shown:
+            self.hide_tip_shown = True
+            self._save_config()
+            if self.tray is not None:
+                self.tray.show_balloon(BALLOON_TITLE, BALLOON_FIRST_HIDE)
 
     def show(self, now: Optional[int] = None) -> None:
         current = self.now() if now is None else now
         self.controller.start(current)
         self.pack = self.cache.get(self.controller.current.key)
-        self.frame_index = 0
+        self.frame_index = self._loop_start_frame()
         self.frame_started_at = current
         self.action_bubble = ""
         self.flash_text = ""
         self.visible = True
-        # 先画好首帧再显示窗口（与启动时一致），避免显示瞬间闪出隐藏前的旧画面
+        self._auto_hidden_fullscreen = False
         self._paint(current)
         self.window.show(activate=False)
-        if self.tray is not None:
-            self.tray.set_tip(TRAY_TIP)
+        self._reschedule_timers(current)
+        self._update_tray_tip()
 
     def toggle_visible(self, now: Optional[int] = None) -> None:
         current = self.now() if now is None else now
@@ -337,18 +647,34 @@ class XiaoboApp:
             self.show(current)
 
     def _save_config(self) -> None:
-        if not config_module.save_state(self.config_file, self.x, self.y, self.always_on_top):
+        extra = {
+            "quiet_key": self.quiet_key,
+            "opacity": self.opacity,
+            "scale": self.scale,
+            "frequency": self.frequency,
+            "show_bubbles": self.show_bubbles,
+            "click_through": self.click_through,
+            "auto_hide_fullscreen": self.auto_hide_fullscreen,
+            "reminder_minutes": self.reminder_minutes,
+            "first_run_done": self.first_run_done,
+            "hide_tip_shown": self.hide_tip_shown,
+        }
+        if not config_module.save_state(self.config_file, self.x, self.y, self.always_on_top, extra=extra):
             self.log.warning("保存设置失败：%s", self.config_file)
 
     def reset_position(self, now: Optional[int] = None) -> None:
         current = self.now() if now is None else now
-        x, y = config_module.default_position(self.work_area)
+        self.work_area = w32.get_work_area()
+        self.virtual = w32.get_virtual_screen()
+        w, h = config_module.scaled_size(self.scale)
+        x, y = config_module.default_position(self.work_area, width=w, height=h)
         self.x, self.y = x, y
         self.window.move_to(x, y)
         self._save_config()
         self._flash(FLASH_RESET, 2000, current)
-        if self.visible:
+        if self._is_rendering_active():
             self._paint(current)
+            self._reschedule_timers(current)
 
     def toggle_topmost(self, now: Optional[int] = None) -> None:
         current = self.now() if now is None else now
@@ -356,21 +682,16 @@ class XiaoboApp:
         self.window.set_topmost(self.always_on_top)
         self._save_config()
         self._flash(FLASH_TOPMOST_ON if self.always_on_top else FLASH_TOPMOST_OFF, 2000, current)
-        if self.visible:
+        if self._is_rendering_active():
             self._paint(current)
+            self._reschedule_timers(current)
 
     def set_quiet_action(self, key: Optional[str], now: Optional[int] = None) -> None:
-        """开启/切换/关闭安静模式。
-
-        ``key`` 为持续动作 key（端坐 / 忙一会儿 / 打盹 / 趴下休息）时进入安静模式并一直循环该动作；
-        为 ``None`` 时关闭安静模式，恢复 8～20 秒随机。
-        """
         current = self.now() if now is None else now
         if key is not None:
             if key not in actions_module.QUIET_LOOP_RANGES:
                 self.log.warning("未知安静模式动作：%s", key)
                 return
-            # 先加载持续动作帧包再改状态，避免加载期间状态与画面不一致
             pack = self.cache.get(key)
             action = self.controller.set_quiet(True, current, key)
             self._enter_quiet_loop(action, current, pack=pack)
@@ -379,35 +700,106 @@ class XiaoboApp:
         else:
             self.controller.set_quiet(False, current)
             if self.controller.is_idle:
-                # 从持续动作循环退出：画面同步回端坐首帧并重新计时
                 self.pack = self.cache.get(self.catalog.idle.key)
                 self.frame_index = 0
                 self.frame_started_at = current
                 self.action_bubble = ""
             self.flash_text = ""
             self._flash(FLASH_QUIET_OFF, 2000, current)
-        if self.visible:
+        self._save_config()
+        if self._is_rendering_active():
             self._paint(current)
+            self._reschedule_timers(current)
+
+    def set_opacity(self, percent: int, now: Optional[int] = None) -> None:
+        if percent not in config_module.VALID_OPACITIES:
+            return
+        current = self.now() if now is None else now
+        self.opacity = int(percent)
+        self.window.set_opacity(self.opacity)
+        self._save_config()
+        if self._is_rendering_active():
+            self._paint(current)
+
+    def set_scale(self, percent: int, now: Optional[int] = None) -> None:
+        if percent not in config_module.VALID_SCALES:
+            return
+        current = self.now() if now is None else now
+        old_w, old_h = config_module.scaled_size(self.scale)
+        self.scale = int(percent)
+        new_w, new_h = self.window.set_scale(self.scale)
+        # 以右下角为锚点缩放，视觉位置更稳
+        nx = self.x + (old_w - new_w)
+        ny = self.y + (old_h - new_h)
+        mon = w32.get_monitor_work_area(nx + new_w // 2, ny + new_h // 2)
+        self.x, self.y = config_module.clamp_position(nx, ny, mon, width=new_w, height=new_h)
+        self.window.move_to(self.x, self.y)
+        self._save_config()
+        if self._is_rendering_active():
+            self._paint(current)
+
+    def set_frequency(self, freq: str, now: Optional[int] = None) -> None:
+        if freq not in config_module.VALID_FREQUENCIES:
+            return
+        current = self.now() if now is None else now
+        self.frequency = freq
+        self.controller.set_frequency(freq, current)
+        self._save_config()
+        self._reschedule_timers(current)
+
+    def toggle_bubbles(self, now: Optional[int] = None) -> None:
+        current = self.now() if now is None else now
+        self.show_bubbles = not self.show_bubbles
+        self._save_config()
+        if self._is_rendering_active():
+            self._paint(current)
+
+    def toggle_click_through(self, now: Optional[int] = None) -> None:
+        self.click_through = not self.click_through
+        self.window.set_click_through(self.click_through)
+        self._save_config()
+        self._update_tray_tip()
+        if self.click_through and self.tray is not None:
+            self.tray.show_balloon(BALLOON_TITLE, BALLOON_CLICK_THROUGH_ON)
+
+    def toggle_auto_hide_fullscreen(self, now: Optional[int] = None) -> None:
+        current = self.now() if now is None else now
+        self.auto_hide_fullscreen = not self.auto_hide_fullscreen
+        if not self.auto_hide_fullscreen and self._auto_hidden_fullscreen:
+            self._auto_hidden_fullscreen = False
+            if self.visible:
+                self._paint(current)
+                self.window.show(activate=False)
+        self._save_config()
+        self._reschedule_timers(current)
+
+    def set_reminder(self, minutes: int, now: Optional[int] = None) -> None:
+        if minutes not in config_module.VALID_REMINDERS:
+            return
+        current = self.now() if now is None else now
+        self.reminder_minutes = int(minutes)
+        self.controller.set_reminder(self.reminder_minutes, current)
+        self._save_config()
+        self._reschedule_timers(current)
 
     def toggle_autostart(self, now: Optional[int] = None) -> None:
         current = self.now() if now is None else now
         want = not autostart.is_enabled()
         ok = autostart.set_enabled(want, self.app_dir)
-        if not ok:
-            text = FLASH_AUTOSTART_FAIL
-        else:
-            text = FLASH_AUTOSTART_ON if want else FLASH_AUTOSTART_OFF
+        text = FLASH_AUTOSTART_FAIL if not ok else (FLASH_AUTOSTART_ON if want else FLASH_AUTOSTART_OFF)
         self._flash(text, 2400, current)
-        if self.visible:
+        if self._is_rendering_active():
             self._paint(current)
+            self._reschedule_timers(current)
 
     def show_about(self, now: Optional[int] = None) -> None:
         current = self.now() if now is None else now
         if not self.visible:
             self.show(current)
         self._flash(FLASH_ABOUT, 3200, current)
-        if self.visible:
+        if self._is_rendering_active():
             self._paint(current)
+            self._reschedule_timers(current)
 
     # ---- 菜单命令分发 ----
 
@@ -420,30 +812,39 @@ class XiaoboApp:
         if index is not None:
             self.trigger(self.catalog.actions[index].key, current, manual=True)
             return
-        if cmd_id == menu_model.CMD_RESET:
-            self.reset_position(current)
-        elif cmd_id == menu_model.CMD_TOPMOST:
-            self.toggle_topmost(current)
-        elif cmd_id == menu_model.CMD_AUTOSTART:
-            self.toggle_autostart(current)
-        elif cmd_id == menu_model.CMD_QUIET_OFF:
-            self.set_quiet_action(None, current)
-        else:
-            quiet_index = menu_model.quiet_index_from_command(cmd_id, len(actions_module.QUIET_ACTIONS))
-            if quiet_index is not None:
-                self.set_quiet_action(actions_module.QUIET_ACTIONS[quiet_index][0], current)
-                return
-            self._dispatch_misc_command(cmd_id, current)
+        quiet_index = menu_model.quiet_index_from_command(cmd_id, len(actions_module.QUIET_ACTIONS))
+        if quiet_index is not None:
+            self.set_quiet_action(actions_module.QUIET_ACTIONS[quiet_index][0], current)
+            return
 
-    def _dispatch_misc_command(self, cmd_id: int, current: int) -> None:
-        if cmd_id == menu_model.CMD_HIDE:
-            self.hide(current)
-        elif cmd_id == menu_model.CMD_TOGGLE:
-            self.toggle_visible(current)
-        elif cmd_id == menu_model.CMD_ABOUT:
-            self.show_about(current)
-        elif cmd_id == menu_model.CMD_EXIT:
-            self.quit()
+        handlers = {
+            menu_model.CMD_RESET: lambda: self.reset_position(current),
+            menu_model.CMD_TOPMOST: lambda: self.toggle_topmost(current),
+            menu_model.CMD_AUTOSTART: lambda: self.toggle_autostart(current),
+            menu_model.CMD_QUIET_OFF: lambda: self.set_quiet_action(None, current),
+            menu_model.CMD_HIDE: lambda: self.hide(current),
+            menu_model.CMD_TOGGLE: lambda: self.toggle_visible(current),
+            menu_model.CMD_ABOUT: lambda: self.show_about(current),
+            menu_model.CMD_EXIT: self.quit,
+            menu_model.CMD_OPACITY_100: lambda: self.set_opacity(100, current),
+            menu_model.CMD_OPACITY_75: lambda: self.set_opacity(75, current),
+            menu_model.CMD_OPACITY_50: lambda: self.set_opacity(50, current),
+            menu_model.CMD_SCALE_75: lambda: self.set_scale(75, current),
+            menu_model.CMD_SCALE_100: lambda: self.set_scale(100, current),
+            menu_model.CMD_SCALE_125: lambda: self.set_scale(125, current),
+            menu_model.CMD_FREQ_QUIET: lambda: self.set_frequency("quiet", current),
+            menu_model.CMD_FREQ_NORMAL: lambda: self.set_frequency("normal", current),
+            menu_model.CMD_FREQ_ACTIVE: lambda: self.set_frequency("active", current),
+            menu_model.CMD_SHOW_BUBBLES: lambda: self.toggle_bubbles(current),
+            menu_model.CMD_CLICK_THROUGH: lambda: self.toggle_click_through(current),
+            menu_model.CMD_AUTO_HIDE_FULLSCREEN: lambda: self.toggle_auto_hide_fullscreen(current),
+            menu_model.CMD_REMINDER_0: lambda: self.set_reminder(0, current),
+            menu_model.CMD_REMINDER_45: lambda: self.set_reminder(45, current),
+            menu_model.CMD_REMINDER_60: lambda: self.set_reminder(60, current),
+        }
+        fn = handlers.get(cmd_id)
+        if fn is not None:
+            fn()
         else:
             self.log.warning("未知菜单命令：%s", cmd_id)
 
@@ -453,6 +854,7 @@ class XiaoboApp:
         self.window.destroy()
 
     def on_destroy(self) -> None:
+        self.cache.shutdown()
         if self.tray is not None:
             try:
                 self.tray.remove()
@@ -497,5 +899,6 @@ def main(app_dir: Path) -> int:
         app = XiaoboApp(app_dir, config_dir=config_dir, logger=logger)
         app.run()
     finally:
+        w32.release_single_instance(mutex)
         logger.info("小波桌宠退出")
     return 0

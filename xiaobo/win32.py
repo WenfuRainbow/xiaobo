@@ -1,7 +1,10 @@
-"""Win32 底层封装：分层透明窗口、托盘图标、弹出菜单与屏幕尺寸。
+"""Win32 底层封装：分层透明窗口、托盘图标、弹出菜单、多屏/全屏/锁屏与热键。
 
-窗口用 UpdateLayeredWindow 提交带逐像素 alpha 的位图，所以透明区域、圆角气泡和
-猫边缘都由像素 alpha 决定；鼠标命中同样按 alpha 判断，透明区域会穿透到桌面。
+核心机制：
+- 窗口启用 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE，
+  并拦截 WM_MOUSEACTIVATE 返回 MA_NOACTIVATE，确保点击/拖拽绝不抢占工作窗口焦点。
+- UpdateLayeredWindow 零拷贝直写 DIB，支持 SourceConstantAlpha 透明度与运行时缩放。
+- 支持 WS_EX_TRANSPARENT 鼠标穿透、TaskbarCreated 托盘自愈、全屏检测、锁屏暂停与全局热键。
 """
 
 from __future__ import annotations
@@ -16,15 +19,20 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+try:
+    wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+except OSError:
+    wtsapi32 = None
 
 LRESULT = ctypes.c_ssize_t
+LONG_PTR = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 HDC = ctypes.c_void_p
 HMENU = ctypes.c_void_p
 HICON = ctypes.c_void_p
 HBITMAP = ctypes.c_void_p
 HGDIOBJ = ctypes.c_void_p
-HGLOBAL = ctypes.c_void_p
+HMONITOR = ctypes.c_void_p
 
 
 class POINT(ctypes.Structure):
@@ -41,6 +49,15 @@ class RECT(ctypes.Structure):
         ("top", ctypes.c_long),
         ("right", ctypes.c_long),
         ("bottom", ctypes.c_long),
+    ]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", RECT),
+        ("rcWork", RECT),
+        ("dwFlags", wintypes.DWORD),
     ]
 
 
@@ -66,6 +83,15 @@ class BITMAPINFOHEADER(ctypes.Structure):
         ("biYPelsPerMeter", ctypes.c_long),
         ("biClrUsed", wintypes.DWORD),
         ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class TRACKMOUSEEVENT(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("hwndTrack", wintypes.HWND),
+        ("dwHoverTime", wintypes.DWORD),
     ]
 
 
@@ -137,6 +163,7 @@ def _proto(dll, name: str, restype, *argtypes):
 _GetModuleHandleW = _proto(kernel32, "GetModuleHandleW", wintypes.HMODULE, wintypes.LPCWSTR)
 _RegisterClassExW = _proto(user32, "RegisterClassExW", wintypes.ATOM, ctypes.POINTER(WNDCLASSEXW))
 _UnregisterClassW = _proto(user32, "UnregisterClassW", wintypes.BOOL, wintypes.LPCWSTR, wintypes.HINSTANCE)
+_RegisterWindowMessageW = _proto(user32, "RegisterWindowMessageW", wintypes.UINT, wintypes.LPCWSTR)
 _CreateWindowExW = _proto(
     user32,
     "CreateWindowExW",
@@ -172,6 +199,21 @@ _SetWindowPos = _proto(
     ctypes.c_int,
     wintypes.UINT,
 )
+_GetWindowLongPtrW = _proto(
+    user32,
+    "GetWindowLongPtrW" if ctypes.sizeof(ctypes.c_void_p) == 8 else "GetWindowLongW",
+    LONG_PTR,
+    wintypes.HWND,
+    ctypes.c_int,
+)
+_SetWindowLongPtrW = _proto(
+    user32,
+    "SetWindowLongPtrW" if ctypes.sizeof(ctypes.c_void_p) == 8 else "SetWindowLongW",
+    LONG_PTR,
+    wintypes.HWND,
+    ctypes.c_int,
+    LONG_PTR,
+)
 _GetMessageW = _proto(
     user32, "GetMessageW", ctypes.c_int, ctypes.POINTER(MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT
 )
@@ -184,20 +226,34 @@ _PostMessageW = _proto(
 _SetTimer = _proto(user32, "SetTimer", ctypes.c_size_t, wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p)
 _KillTimer = _proto(user32, "KillTimer", wintypes.BOOL, wintypes.HWND, ctypes.c_size_t)
 _GetCursorPos = _proto(user32, "GetCursorPos", wintypes.BOOL, ctypes.POINTER(POINT))
-_GetCapture = _proto(user32, "GetCapture", wintypes.HWND)
 _SetCapture = _proto(user32, "SetCapture", wintypes.HWND, wintypes.HWND)
 _ReleaseCapture = _proto(user32, "ReleaseCapture", wintypes.BOOL)
 _SetForegroundWindow = _proto(user32, "SetForegroundWindow", wintypes.BOOL, wintypes.HWND)
 _LoadCursorW = _proto(user32, "LoadCursorW", ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
 _LoadImageW = _proto(
-    user32, "LoadImageW", ctypes.c_void_p, ctypes.c_void_p, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT
+    user32,
+    "LoadImageW",
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    wintypes.LPCWSTR,
+    wintypes.UINT,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.UINT,
 )
 _DestroyIcon = _proto(user32, "DestroyIcon", wintypes.BOOL, HICON)
 _GetDC = _proto(user32, "GetDC", HDC, wintypes.HWND)
 _ReleaseDC = _proto(user32, "ReleaseDC", ctypes.c_int, wintypes.HWND, HDC)
 _GetSystemMetrics = _proto(user32, "GetSystemMetrics", ctypes.c_int, ctypes.c_int)
-_SystemParametersInfoW = _proto(user32, "SystemParametersInfoW", wintypes.BOOL, wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT)
+_SystemParametersInfoW = _proto(
+    user32, "SystemParametersInfoW", wintypes.BOOL, wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT
+)
 _MessageBoxW = _proto(user32, "MessageBoxW", ctypes.c_int, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT)
+_MonitorFromPoint = _proto(user32, "MonitorFromPoint", HMONITOR, POINT, wintypes.DWORD)
+_GetMonitorInfoW = _proto(user32, "GetMonitorInfoW", wintypes.BOOL, HMONITOR, ctypes.POINTER(MONITORINFO))
+_RegisterHotKey = _proto(user32, "RegisterHotKey", wintypes.BOOL, wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT)
+_UnregisterHotKey = _proto(user32, "UnregisterHotKey", wintypes.BOOL, wintypes.HWND, ctypes.c_int)
+_TrackMouseEvent = _proto(user32, "TrackMouseEvent", wintypes.BOOL, ctypes.POINTER(TRACKMOUSEEVENT))
 
 # ---- GDI ----
 _CreateCompatibleDC = _proto(gdi32, "CreateCompatibleDC", HDC, HDC)
@@ -215,6 +271,23 @@ _CreateDIBSection = _proto(
 )
 _SelectObject = _proto(gdi32, "SelectObject", HGDIOBJ, HDC, HGDIOBJ)
 _DeleteObject = _proto(gdi32, "DeleteObject", wintypes.BOOL, HGDIOBJ)
+_SetStretchBltMode = _proto(gdi32, "SetStretchBltMode", ctypes.c_int, HDC, ctypes.c_int)
+_StretchBlt = _proto(
+    gdi32,
+    "StretchBlt",
+    wintypes.BOOL,
+    HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.DWORD,
+)
 _UpdateLayeredWindow = _proto(
     user32,
     "UpdateLayeredWindow",
@@ -230,12 +303,35 @@ _UpdateLayeredWindow = _proto(
     wintypes.DWORD,
 )
 
-# ---- 菜单与托盘 ----
+# ---- 菜单、托盘与全屏检测 ----
 _CreatePopupMenu = _proto(user32, "CreatePopupMenu", HMENU)
 _AppendMenuW = _proto(user32, "AppendMenuW", wintypes.BOOL, HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR)
-_TrackPopupMenuEx = _proto(user32, "TrackPopupMenuEx", wintypes.BOOL, HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.HWND, ctypes.c_void_p)
+_TrackPopupMenuEx = _proto(
+    user32, "TrackPopupMenuEx", wintypes.BOOL, HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.HWND, ctypes.c_void_p
+)
 _DestroyMenu = _proto(user32, "DestroyMenu", wintypes.BOOL, HMENU)
 _ShellNotifyIconW = _proto(shell32, "Shell_NotifyIconW", wintypes.BOOL, wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW))
+try:
+    _SHQueryUserNotificationState = _proto(
+        shell32, "SHQueryUserNotificationState", ctypes.c_long, ctypes.POINTER(ctypes.c_int)
+    )
+except AttributeError:
+    _SHQueryUserNotificationState = None
+
+if wtsapi32 is not None:
+    try:
+        _WTSRegisterSessionNotification = _proto(
+            wtsapi32, "WTSRegisterSessionNotification", wintypes.BOOL, wintypes.HWND, wintypes.DWORD
+        )
+        _WTSUnRegisterSessionNotification = _proto(
+            wtsapi32, "WTSUnRegisterSessionNotification", wintypes.BOOL, wintypes.HWND
+        )
+    except AttributeError:
+        _WTSRegisterSessionNotification = None
+        _WTSUnRegisterSessionNotification = None
+else:
+    _WTSRegisterSessionNotification = None
+    _WTSUnRegisterSessionNotification = None
 
 # ---- 内核 ----
 _CreateMutexW = _proto(kernel32, "CreateMutexW", wintypes.HANDLE, ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
@@ -245,21 +341,36 @@ _CloseHandle = _proto(kernel32, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
 # ---- 常量 ----
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
+WM_QUERYENDSESSION = 0x0011
 WM_ERASEBKGND = 0x0014
+WM_ENDSESSION = 0x0016
+WM_SETTINGCHANGE = 0x001A
+WM_MOUSEACTIVATE = 0x0021
+WM_DISPLAYCHANGE = 0x007E
 WM_TIMER = 0x0113
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 WM_RBUTTONUP = 0x0205
 WM_CAPTURECHANGED = 0x0215
+WM_MOUSEHOVER = 0x02A1
+WM_MOUSELEAVE = 0x02A3
+WM_WTSSESSION_CHANGE = 0x02B1
+WM_DPICHANGED = 0x02E0
+WM_HOTKEY = 0x0312
 WM_NULL = 0x0000
 WM_APP = 0x8000
 WM_TRAY = WM_APP + 1
+WM_PACK_READY = WM_APP + 2
 
+MA_NOACTIVATE = 3
 WS_POPUP = 0x80000000
 WS_EX_TOPMOST = 0x00000008
+WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_LAYERED = 0x00080000
+WS_EX_NOACTIVATE = 0x08000000
+GWL_EXSTYLE = -20
 
 SW_HIDE = 0
 SW_SHOWNOACTIVATE = 4
@@ -271,12 +382,15 @@ SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 
 ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00
 AC_SRC_ALPHA = 0x01
 DIB_RGB_COLORS = 0
 BI_RGB = 0
+HALFTONE = 4
+SRCCOPY = 0x00CC0020
 IDC_ARROW = 32512
 
 MF_STRING = 0x0000
@@ -296,15 +410,37 @@ SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
 SPI_GETWORKAREA = 0x0030
+MONITOR_DEFAULTTONEAREST = 2
+
 NIM_ADD = 0
 NIM_MODIFY = 1
 NIM_DELETE = 2
 NIF_MESSAGE = 0x00000001
 NIF_ICON = 0x00000002
 NIF_TIP = 0x00000004
+NIF_INFO = 0x00000010
+NIIF_INFO = 0x00000001
+
 MB_OK = 0x00000000
 MB_ICONERROR = 0x00000010
 ERROR_ALREADY_EXISTS = 183
+
+QUNS_BUSY = 2
+QUNS_RUNNING_D3D_FULL_SCREEN = 3
+QUNS_PRESENTATION_MODE = 4
+
+NOTIFY_FOR_THIS_SESSION = 0
+WTS_SESSION_LOCK = 0x7
+WTS_SESSION_UNLOCK = 0x8
+
+TME_HOVER = 0x00000001
+TME_LEAVE = 0x00000002
+
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_NOREPEAT = 0x4000
+VK_X = 0x58
+HOTKEY_TOGGLE_ID = 1
 
 
 def now_ms() -> int:
@@ -326,7 +462,7 @@ def enable_dpi_awareness() -> None:
         fn.argtypes = [ctypes.c_void_p]
         if fn(ctypes.c_void_p(-4)):
             return
-    except Exception:  # noqa: BLE001 - 旧系统没有该 API
+    except Exception:  # noqa: BLE001
         pass
     try:
         shcore = ctypes.WinDLL("shcore")
@@ -351,6 +487,18 @@ def get_work_area() -> Tuple[int, int, int, int]:
     return (0, 0, 1920, 1040)
 
 
+def get_monitor_work_area(x: int, y: int) -> Tuple[int, int, int, int]:
+    """获取包含点 (x, y) 的最近显示器工作区 (x, y, width, height)。"""
+    mon = _MonitorFromPoint(POINT(int(x), int(y)), MONITOR_DEFAULTTONEAREST)
+    if mon:
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if _GetMonitorInfoW(mon, ctypes.byref(info)):
+            r = info.rcWork
+            return (r.left, r.top, r.right - r.left, r.bottom - r.top)
+    return get_work_area()
+
+
 def get_virtual_screen() -> Tuple[int, int, int, int]:
     """所有显示器拼成的虚拟桌面 (x, y, width, height)。"""
     width = int(_GetSystemMetrics(SM_CXVIRTUALSCREEN))
@@ -365,6 +513,19 @@ def get_virtual_screen() -> Tuple[int, int, int, int]:
     )
 
 
+def is_fullscreen_app_active() -> bool:
+    """检测当前是否有全屏应用（游戏、全屏视频、演示/投屏模式）。"""
+    if _SHQueryUserNotificationState is None:
+        return False
+    state = ctypes.c_int(0)
+    try:
+        if _SHQueryUserNotificationState(ctypes.byref(state)) == 0:
+            return state.value in (QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE)
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
 def message_box_error(title: str, text: str) -> None:
     try:
         _MessageBoxW(None, text, title, MB_ICONERROR | MB_OK)
@@ -373,18 +534,47 @@ def message_box_error(title: str, text: str) -> None:
 
 
 def acquire_single_instance(name: str = "Local\\XiaoboPet.Singleton"):
-    """创建单实例互斥量；已有实例时返回 None。调用方需保留返回值防止被回收。"""
+    """创建单实例互斥量；已有实例或创建失败时返回 None。调用方需保留返回值防止被回收。"""
     handle = _CreateMutexW(None, False, name)
     if not handle:
-        return ctypes.c_void_p(0)
+        return None
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         _CloseHandle(handle)
         return None
     return handle
 
 
+def release_single_instance(handle) -> None:
+    if handle:
+        try:
+            _CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _create_dib(screen_dc, width: int, height: int):
+    mem_dc = _CreateCompatibleDC(screen_dc)
+    bmi = BITMAPINFOHEADER()
+    bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bmi.biWidth = width
+    bmi.biHeight = -height  # 顶向下
+    bmi.biPlanes = 1
+    bmi.biBitCount = 32
+    bmi.biCompression = BI_RGB
+    bits = ctypes.c_void_p()
+    bitmap = _CreateDIBSection(
+        screen_dc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits), None, 0
+    )
+    if not bitmap:
+        err = ctypes.get_last_error()
+        _DeleteDC(mem_dc)
+        raise ctypes.WinError(err)
+    old_bitmap = _SelectObject(mem_dc, bitmap)
+    return mem_dc, bitmap, old_bitmap, bits
+
+
 class PetWindow:
-    """无边框、透明、置顶的桌宠窗口。"""
+    """无边框、透明、不抢焦点的桌宠窗口。"""
 
     def __init__(
         self,
@@ -396,41 +586,64 @@ class PetWindow:
         y: int,
         icon_path: str,
         on_click: Optional[Callable[[], None]] = None,
+        on_drag_start: Optional[Callable[[], None]] = None,
         on_drag_move: Optional[Callable[[int, int], None]] = None,
         on_drag_end: Optional[Callable[[int, int], None]] = None,
-        on_timer: Optional[Callable[[], None]] = None,
+        on_timer: Optional[Callable[[int], None]] = None,
         on_right_click: Optional[Callable[[], None]] = None,
         on_tray_click: Optional[Callable[[], None]] = None,
         on_tray_menu: Optional[Callable[[], None]] = None,
+        on_hover: Optional[Callable[[], None]] = None,
+        on_hotkey: Optional[Callable[[int], None]] = None,
+        on_display_change: Optional[Callable[[], None]] = None,
+        on_taskbar_created: Optional[Callable[[], None]] = None,
+        on_session_lock: Optional[Callable[[bool], None]] = None,
+        on_pack_ready: Optional[Callable[[], None]] = None,
         on_destroy: Optional[Callable[[], None]] = None,
         on_error: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.title = title
+        self.src_width = int(width)
+        self.src_height = int(height)
         self.width = int(width)
         self.height = int(height)
+        self.scale = 100
+        self.opacity_alpha = 255
+        self.click_through = False
         self.x = int(x)
         self.y = int(y)
         self.hwnd: Optional[int] = None
 
         self._on_click = on_click
+        self._on_drag_start = on_drag_start
         self._on_drag_move = on_drag_move
         self._on_drag_end = on_drag_end
         self._on_timer = on_timer
         self._on_right_click = on_right_click
         self._on_tray_click = on_tray_click
         self._on_tray_menu = on_tray_menu
+        self._on_hover = on_hover
+        self._on_hotkey = on_hotkey
+        self._on_display_change = on_display_change
+        self._on_taskbar_created = on_taskbar_created
+        self._on_session_lock = on_session_lock
+        self._on_pack_ready = on_pack_ready
         self._on_destroy = on_destroy
         self._on_error = on_error
 
-        self._drag = None  # {"cursor": (x, y), "origin": (x, y), "moved": bool}
-        self._timer_ids: List[int] = []
+        self._drag = None
+        self._tracking_hover = False
+        self._timer_ids: set[int] = set()
+        self._hotkey_ids: set[int] = set()
+        self._wts_registered = False
         self._closed = False
         self._class_registered = False
         self._class_name = "XiaoboPetWindow.%d.%d" % (os.getpid(), id(self))
+        self._msg_taskbar_created = int(_RegisterWindowMessageW("TaskbarCreated"))
 
         self._hinstance = _GetModuleHandleW(None)
-        big_icon = _LoadImageW(None, icon_path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE)
-        small_icon = _LoadImageW(
+        self._big_icon = _LoadImageW(None, icon_path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE)
+        self._small_icon = _LoadImageW(
             None,
             icon_path,
             IMAGE_ICON,
@@ -448,17 +661,19 @@ class PetWindow:
         wc.cbClsExtra = 0
         wc.cbWndExtra = 0
         wc.hInstance = self._hinstance
-        wc.hIcon = big_icon or small_icon or None
+        wc.hIcon = self._big_icon or self._small_icon or None
         wc.hCursor = self._cursor
         wc.hbrBackground = None
         wc.lpszMenuName = None
         wc.lpszClassName = self._class_name
-        wc.hIconSm = small_icon or big_icon or None
+        wc.hIconSm = self._small_icon or self._big_icon or None
         if not _RegisterClassExW(ctypes.byref(wc)):
-            raise ctypes.WinError(ctypes.get_last_error())
+            err = ctypes.get_last_error()
+            self._destroy_icons()
+            raise ctypes.WinError(err)
         self._class_registered = True
 
-        ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+        ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
         self.hwnd = _CreateWindowExW(
             ex_style,
             self._class_name,
@@ -476,53 +691,129 @@ class PetWindow:
         if not self.hwnd:
             err = ctypes.get_last_error()
             self._unregister_class()
+            self._destroy_icons()
             raise ctypes.WinError(err)
 
-        # 预乘 BGRA 的 32 位 DIB 离屏位图，每帧直接 memmove 过去再提交给系统合成
         self._screen_dc = _GetDC(None)
-        self._mem_dc = _CreateCompatibleDC(self._screen_dc)
-        bmi = BITMAPINFOHEADER()
-        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.biWidth = self.width
-        bmi.biHeight = -self.height  # 负数表示从上到下的行序
-        bmi.biPlanes = 1
-        bmi.biBitCount = 32
-        bmi.biCompression = BI_RGB
-        self._bits = ctypes.c_void_p()
-        self._bitmap = _CreateDIBSection(
-            self._screen_dc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(self._bits), None, 0
-        )
-        if not self._bitmap:
-            err = ctypes.get_last_error()
+        self._mem_dc = None
+        self._bitmap = None
+        self._old_bitmap = None
+        self._bits = None
+        self._scaled_dc = None
+        self._scaled_bitmap = None
+        self._scaled_old_bitmap = None
+        self._scaled_bits = None
+
+        try:
+            self._mem_dc, self._bitmap, self._old_bitmap, self._bits = _create_dib(
+                self._screen_dc, self.src_width, self.src_height
+            )
+        except Exception:
             self._release_gdi()
             _DestroyWindow(self.hwnd)
             self.hwnd = None
             self._unregister_class()
-            raise ctypes.WinError(err)
-        self._old_bitmap = _SelectObject(self._mem_dc, self._bitmap)
+            self._destroy_icons()
+            raise
 
-    # ---- 窗口操作 ----
+        if _WTSRegisterSessionNotification is not None:
+            if _WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION):
+                self._wts_registered = True
 
-    def paint(self, buffer) -> None:
-        """提交整窗预乘 BGRA 位图并更新窗口位置。"""
+    # ---- 窗口与渲染操作 ----
+
+    def set_opacity(self, percent: int) -> None:
+        p = max(10, min(100, int(percent)))
+        self.opacity_alpha = max(25, min(255, int(round(255 * p / 100.0))))
+
+    def set_scale(self, percent: int) -> Tuple[int, int]:
+        p = int(percent)
+        if p == self.scale:
+            return (self.width, self.height)
+        self.scale = p
+        self.width = max(1, int(round(self.src_width * p / 100.0)))
+        self.height = max(1, int(round(self.src_height * p / 100.0)))
+        self._release_scaled_gdi()
+        if p != 100 and self._screen_dc:
+            self._scaled_dc, self._scaled_bitmap, self._scaled_old_bitmap, self._scaled_bits = _create_dib(
+                self._screen_dc, self.width, self.height
+            )
+            _SetStretchBltMode(self._scaled_dc, HALFTONE)
+        return (self.width, self.height)
+
+    def set_click_through(self, enabled: bool) -> None:
+        self.click_through = bool(enabled)
         if not self.hwnd:
             return
-        if len(buffer) != self.width * self.height * 4:
+        style = int(_GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE))
+        if self.click_through:
+            style |= WS_EX_TRANSPARENT
+        else:
+            style &= ~WS_EX_TRANSPARENT
+        _SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style)
+        _SetWindowPos(
+            self.hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+
+    def register_hotkey(self, hotkey_id: int, modifiers: int, vk: int) -> bool:
+        if not self.hwnd:
+            return False
+        if _RegisterHotKey(self.hwnd, int(hotkey_id), int(modifiers), int(vk)):
+            self._hotkey_ids.add(int(hotkey_id))
+            return True
+        return False
+
+    def post_pack_ready(self) -> None:
+        if self.hwnd:
+            _PostMessageW(self.hwnd, WM_PACK_READY, 0, 0)
+
+    def paint(self, buffer) -> None:
+        """零拷贝提交整窗预乘 BGRA 位图并更新窗口位置、透明度与缩放。"""
+        if not self.hwnd:
+            return
+        expected = self.src_width * self.src_height * 4
+        if len(buffer) != expected:
             raise ValueError("位图长度不符：%d" % len(buffer))
-        # ctypes.memmove 不能直接接受 bytearray（Composer 的复用缓冲区），转成 bytes 再拷
-        if not isinstance(buffer, bytes):
-            buffer = bytes(buffer)
-        ctypes.memmove(self._bits, buffer, len(buffer))
+        if isinstance(buffer, bytearray):
+            src_buf = (ctypes.c_char * expected).from_buffer(buffer)
+            ctypes.memmove(self._bits, src_buf, expected)
+        else:
+            ctypes.memmove(self._bits, buffer, expected)
+
+        if self.scale != 100 and self._scaled_dc:
+            _StretchBlt(
+                self._scaled_dc,
+                0,
+                0,
+                self.width,
+                self.height,
+                self._mem_dc,
+                0,
+                0,
+                self.src_width,
+                self.src_height,
+                SRCCOPY,
+            )
+            present_dc = self._scaled_dc
+        else:
+            present_dc = self._mem_dc
+
         dst = POINT(self.x, self.y)
         size = SIZE(self.width, self.height)
         src = POINT(0, 0)
-        blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+        blend = BLENDFUNCTION(AC_SRC_OVER, 0, self.opacity_alpha, AC_SRC_ALPHA)
         if not _UpdateLayeredWindow(
             self.hwnd,
             self._screen_dc,
             ctypes.byref(dst),
             ctypes.byref(size),
-            self._mem_dc,
+            present_dc,
             ctypes.byref(src),
             0,
             ctypes.byref(blend),
@@ -567,13 +858,19 @@ class PetWindow:
     def set_timer(self, timer_id: int, interval_ms: int) -> None:
         if not self.hwnd:
             return
-        if _SetTimer(self.hwnd, timer_id, interval_ms, None):
-            self._timer_ids.append(timer_id)
+        ms = max(10, int(interval_ms))
+        if _SetTimer(self.hwnd, int(timer_id), ms, None):
+            self._timer_ids.add(int(timer_id))
+
+    def kill_timer(self, timer_id: int) -> None:
+        tid = int(timer_id)
+        if self.hwnd and tid in self._timer_ids:
+            _KillTimer(self.hwnd, tid)
+            self._timer_ids.discard(tid)
 
     def destroy(self) -> None:
         if self.hwnd:
             _DestroyWindow(self.hwnd)
-        # DestroyWindow 返回后窗口已不存在，此时注销窗口类才会成功
         self._unregister_class()
 
     # ---- 消息处理 ----
@@ -589,10 +886,46 @@ class PetWindow:
                     pass
             return _DefWindowProcW(hwnd, msg, wparam, lparam)
 
+    def _request_hover_tracking(self, hwnd) -> None:
+        if self._tracking_hover:
+            return
+        tme = TRACKMOUSEEVENT()
+        tme.cbSize = ctypes.sizeof(TRACKMOUSEEVENT)
+        tme.dwFlags = TME_HOVER | TME_LEAVE
+        tme.hwndTrack = hwnd
+        tme.dwHoverTime = 600
+        if _TrackMouseEvent(ctypes.byref(tme)):
+            self._tracking_hover = True
+
     def _dispatch(self, hwnd, msg: int, wparam: int, lparam: int) -> int:
+        if self._msg_taskbar_created and msg == self._msg_taskbar_created:
+            if self._on_taskbar_created is not None:
+                self._on_taskbar_created()
+            return 0
+        if msg == WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE
         if msg == WM_TIMER:
             if self._on_timer is not None and wparam in self._timer_ids:
-                self._on_timer()
+                self._on_timer(wparam)
+            return 0
+        if msg == WM_PACK_READY:
+            if self._on_pack_ready is not None:
+                self._on_pack_ready()
+            return 0
+        if msg == WM_HOTKEY:
+            if self._on_hotkey is not None:
+                self._on_hotkey(wparam)
+            return 0
+        if msg in (WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WM_DPICHANGED):
+            if self._on_display_change is not None:
+                self._on_display_change()
+            return 0
+        if msg == WM_WTSSESSION_CHANGE:
+            if self._on_session_lock is not None:
+                if wparam == WTS_SESSION_LOCK:
+                    self._on_session_lock(True)
+                elif wparam == WTS_SESSION_UNLOCK:
+                    self._on_session_lock(False)
             return 0
         if msg == WM_LBUTTONDOWN:
             cx, cy = cursor_pos()
@@ -609,8 +942,20 @@ class PetWindow:
                     if abs(dx) + abs(dy) <= 4:
                         return 0
                     drag["moved"] = True
+                    if self._on_drag_start is not None:
+                        self._on_drag_start()
                 if self._on_drag_move is not None:
                     self._on_drag_move(drag["origin"][0] + dx, drag["origin"][1] + dy)
+            else:
+                self._request_hover_tracking(hwnd)
+            return 0
+        if msg == WM_MOUSEHOVER:
+            self._tracking_hover = False
+            if self._drag is None and self._on_hover is not None:
+                self._on_hover()
+            return 0
+        if msg == WM_MOUSELEAVE:
+            self._tracking_hover = False
             return 0
         if msg == WM_LBUTTONUP:
             drag = self._drag
@@ -624,7 +969,10 @@ class PetWindow:
                     self._on_click()
             return 0
         if msg == WM_CAPTURECHANGED:
+            drag = self._drag
             self._drag = None
+            if drag is not None and drag.get("moved") and self._on_drag_end is not None:
+                self._on_drag_end(self.x, self.y)
             return 0
         if msg == WM_RBUTTONUP:
             if self._on_right_click is not None:
@@ -641,6 +989,12 @@ class PetWindow:
             return 0
         if msg == WM_ERASEBKGND:
             return 1
+        if msg == WM_QUERYENDSESSION:
+            return 1
+        if msg == WM_ENDSESSION:
+            if wparam:
+                _DestroyWindow(hwnd)
+            return 0
         if msg == WM_CLOSE:
             _DestroyWindow(hwnd)
             return 0
@@ -652,7 +1006,20 @@ class PetWindow:
             return 0
         return _DefWindowProcW(hwnd, msg, wparam, lparam)
 
+    def _release_scaled_gdi(self) -> None:
+        if self._scaled_dc:
+            if self._scaled_old_bitmap:
+                _SelectObject(self._scaled_dc, self._scaled_old_bitmap)
+                self._scaled_old_bitmap = None
+            _DeleteDC(self._scaled_dc)
+            self._scaled_dc = None
+        if self._scaled_bitmap:
+            _DeleteObject(self._scaled_bitmap)
+            self._scaled_bitmap = None
+        self._scaled_bits = None
+
     def _release_gdi(self) -> None:
+        self._release_scaled_gdi()
         if self._mem_dc:
             if self._old_bitmap:
                 _SelectObject(self._mem_dc, self._old_bitmap)
@@ -666,15 +1033,30 @@ class PetWindow:
             _ReleaseDC(None, self._screen_dc)
             self._screen_dc = None
 
+    def _destroy_icons(self) -> None:
+        if getattr(self, "_big_icon", None):
+            _DestroyIcon(self._big_icon)
+            self._big_icon = None
+        if getattr(self, "_small_icon", None):
+            _DestroyIcon(self._small_icon)
+            self._small_icon = None
+
     def _cleanup(self) -> None:
         if self._closed:
             return
         self._closed = True
         if self.hwnd:
-            for tid in self._timer_ids:
+            for tid in list(self._timer_ids):
                 _KillTimer(self.hwnd, tid)
-            self._timer_ids = []
+            self._timer_ids.clear()
+            for hid in list(self._hotkey_ids):
+                _UnregisterHotKey(self.hwnd, hid)
+            self._hotkey_ids.clear()
+            if self._wts_registered and _WTSUnRegisterSessionNotification is not None:
+                _WTSUnRegisterSessionNotification(self.hwnd)
+                self._wts_registered = False
         self._release_gdi()
+        self._destroy_icons()
         self.hwnd = None
 
     def _unregister_class(self) -> None:
@@ -731,7 +1113,6 @@ class WinMenu:
         return int(cmd) if cmd else None
 
     def destroy(self) -> None:
-        # DestroyMenu 会级联销毁通过 MF_POPUP 挂上来的子菜单，不能重复销毁子菜单句柄
         self._children = []
         if self.handle:
             _DestroyMenu(self.handle)
@@ -739,11 +1120,12 @@ class WinMenu:
 
 
 class TrayIcon:
-    """任务栏托盘图标，通过窗口消息 WM_TRAY 回调鼠标事件。"""
+    """任务栏托盘图标，支持 Explorer 重启重建与原生气泡通知。"""
 
     def __init__(self, hwnd: int, icon_path: str, tip: str) -> None:
         self.hwnd = hwnd
         self.uid = 1
+        self._tip = tip[:127]
         cx = max(16, int(_GetSystemMetrics(SM_CXSMICON)))
         cy = max(16, int(_GetSystemMetrics(SM_CYSMICON)))
         self.hicon = _LoadImageW(None, icon_path, IMAGE_ICON, cx, cy, LR_LOADFROMFILE)
@@ -754,7 +1136,7 @@ class TrayIcon:
         self.data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         self.data.uCallbackMessage = WM_TRAY
         self.data.hIcon = self.hicon or None
-        self.data.szTip = tip
+        self.data.szTip = self._tip
         if not _ShellNotifyIconW(NIM_ADD, ctypes.byref(self.data)):
             if self.hicon:
                 _DestroyIcon(self.hicon)
@@ -762,10 +1144,29 @@ class TrayIcon:
             raise OSError("托盘图标添加失败")
         self._added = True
 
+    def recreate(self) -> bool:
+        """Explorer 重启后重新向任务栏注册托盘图标。"""
+        self.data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        self.data.szTip = self._tip
+        ok = bool(_ShellNotifyIconW(NIM_ADD, ctypes.byref(self.data)))
+        self._added = ok
+        return ok
+
     def set_tip(self, tip: str) -> None:
+        self._tip = tip[:127]
         if not self._added:
             return
-        self.data.szTip = tip[:127]
+        self.data.uFlags = NIF_TIP
+        self.data.szTip = self._tip
+        _ShellNotifyIconW(NIM_MODIFY, ctypes.byref(self.data))
+
+    def show_balloon(self, title: str, text: str) -> None:
+        if not self._added:
+            return
+        self.data.uFlags = NIF_INFO
+        self.data.szInfoTitle = title[:63]
+        self.data.szInfo = text[:255]
+        self.data.dwInfoFlags = NIIF_INFO
         _ShellNotifyIconW(NIM_MODIFY, ctypes.byref(self.data))
 
     def remove(self) -> None:

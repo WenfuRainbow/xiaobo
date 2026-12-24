@@ -69,10 +69,10 @@ class AssetTests(unittest.TestCase):
             self.assertTrue((ASSETS / action.file).exists(), action.file)
             if not action.is_idle:
                 self.assertTrue(action.bubble, action.key)
-        self.assertEqual(len(self.catalog.random_pool), 11)
+        self.assertEqual(len(self.catalog.random_pool), 10)
         self.assertEqual([a.key for a in self.catalog.random_pool], list(actions_module.AMBIENT_KEYS))
         self.assertTrue(all(not a.is_idle for a in self.catalog.random_pool))
-        self.assertEqual(len(self.catalog.manual_only_pool), 12)
+        self.assertEqual(len(self.catalog.manual_only_pool), 13)
         self.assertTrue(all(not a.is_idle for a in self.catalog.manual_only_pool))
         self.assertFalse(set(a.key for a in self.catalog.random_pool) & set(a.key for a in self.catalog.manual_only_pool))
         grouped = [k for _t, group in actions_module.GROUPS for k in group]
@@ -236,8 +236,8 @@ class ControllerTests(unittest.TestCase):
             ctrl = controller_module.Controller(self.catalog, random.Random(seed))
             ctrl.start(1000)
             self.assertTrue(ctrl.is_idle)
-            self.assertGreaterEqual(ctrl.next_random_at - 1000, 8000)
-            self.assertLessEqual(ctrl.next_random_at - 1000, 20000)
+            self.assertGreaterEqual(ctrl.next_random_at - 1000, 45000)
+            self.assertLessEqual(ctrl.next_random_at - 1000, 90000)
             self.assertIsNone(ctrl.due_random(ctrl.next_random_at - 1))
 
     def test_due_random_then_finish(self) -> None:
@@ -250,9 +250,15 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(ctrl.current, action)
         self.assertIsNone(ctrl.due_random(due + 1000))
         ctrl.finish_action(due + 3990)
+        if action.key == "sleep-wake":
+            self.assertEqual(ctrl.current.key, "waking")
+            ctrl.finish_action(due + 7980)
+            base_t = due + 7980
+        else:
+            base_t = due + 3990
         self.assertTrue(ctrl.is_idle)
-        self.assertEqual(ctrl.next_random_at - (due + 3990) >= 8000, True)
-        self.assertEqual(ctrl.next_random_at - (due + 3990) <= 20000, True)
+        self.assertGreaterEqual(ctrl.next_random_at - base_t, 45000)
+        self.assertLessEqual(ctrl.next_random_at - base_t, 90000)
 
     def test_random_never_repeats_and_covers_ambient_pool_only(self) -> None:
         ctrl = controller_module.Controller(self.catalog, random.Random(20261223))
@@ -271,12 +277,16 @@ class ControllerTests(unittest.TestCase):
             prev = action.key
             now += 3990
             ctrl.finish_action(now)
+            if action.key == "sleep-wake":
+                self.assertEqual(ctrl.current.key, "waking")
+                now += 3990
+                ctrl.finish_action(now)
         self.assertEqual(set(seen), set(actions_module.AMBIENT_KEYS))
         self.assertGreater(min(seen.values()), 10)
 
     def test_manual_only_actions_never_auto_play_but_can_be_triggered(self) -> None:
         manual_only = set(a.key for a in self.catalog.manual_only_pool)
-        self.assertEqual(len(manual_only), 12)
+        self.assertEqual(len(manual_only), 13)
         ctrl = controller_module.Controller(self.catalog, random.Random(11))
         ctrl.start(0)
         for _ in range(300):
@@ -366,8 +376,8 @@ class ControllerTests(unittest.TestCase):
         ctrl.set_quiet(False, 6000)
         self.assertFalse(ctrl.quiet_mode)
         self.assertTrue(ctrl.is_idle)
-        self.assertGreaterEqual(ctrl.next_random_at - 6000, 8000)
-        self.assertLessEqual(ctrl.next_random_at - 6000, 20000)
+        self.assertGreaterEqual(ctrl.next_random_at - 6000, 45000)
+        self.assertLessEqual(ctrl.next_random_at - 6000, 90000)
         self.assertIsNotNone(ctrl.due_random(ctrl.next_random_at))
 
 
@@ -384,24 +394,39 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
             state = config_module.load_state(path, WORK, VIRTUAL)
-            self.assertEqual(state, {"x": 1660, "y": 764, "always_on_top": True})
-            self.assertTrue(config_module.save_state(path, 300, 220, False))
+            self.assertEqual((state["x"], state["y"], state["always_on_top"]), (1660, 764, True))
+            self.assertEqual(state["opacity"], 100)
+            self.assertEqual(state["scale"], 100)
+            self.assertEqual(state["frequency"], "normal")
+            self.assertTrue(
+                config_module.save_state(
+                    path,
+                    300,
+                    220,
+                    False,
+                    extra={"opacity": 75, "scale": 125, "quiet_key": "working", "click_through": True},
+                )
+            )
             state = config_module.load_state(path, WORK, VIRTUAL)
-            self.assertEqual(state, {"x": 300, "y": 220, "always_on_top": False})
+            self.assertEqual((state["x"], state["y"], state["always_on_top"]), (300, 220, False))
+            self.assertEqual(state["opacity"], 75)
+            self.assertEqual(state["scale"], 125)
+            self.assertEqual(state["quiet_key"], "working")
+            self.assertTrue(state["click_through"])
 
     def test_offscreen_or_corrupt_falls_back_but_keeps_topmost(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
             path.write_text(json.dumps({"x": 9000, "y": 9000, "always_on_top": False}), encoding="utf-8")
             state = config_module.load_state(path, WORK, VIRTUAL)
-            self.assertEqual(state, {"x": 1660, "y": 764, "always_on_top": False})
+            self.assertEqual((state["x"], state["y"], state["always_on_top"]), (1660, 764, False))
             path.write_text("{broken", encoding="utf-8")
             self.assertEqual(config_module.load_state(path, WORK, VIRTUAL)["always_on_top"], True)
             path.write_text(json.dumps({"x": "a", "y": None}), encoding="utf-8")
             self.assertEqual(config_module.load_state(path, WORK, VIRTUAL)["x"], 1660)
             path.write_text('{"x": NaN, "y": Infinity, "always_on_top": false}', encoding="utf-8")
             bad_float = config_module.load_state(path, WORK, VIRTUAL)
-            self.assertEqual(bad_float, {"x": 1660, "y": 764, "always_on_top": False})
+            self.assertEqual((bad_float["x"], bad_float["y"], bad_float["always_on_top"]), (1660, 764, False))
 
     def test_save_failure_returns_false(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -429,8 +454,6 @@ class MenuTests(unittest.TestCase):
             seen_indices.add(idx)
             self.assertEqual(item.label, self.catalog.actions[idx].menu_label)
         self.assertEqual(seen_indices, set(range(24)))
-        self.assertEqual(action_items[0].label, "01 端坐（待机）")
-        self.assertEqual(action_items[1].label, "11 打盹")
         labels = {it.id: it.label for it in items}
         self.assertEqual(labels[menu_module.CMD_RANDOM], "随机来一个动作")
         self.assertEqual(labels[menu_module.CMD_QUIET_OFF], "关闭（正常随机）")
@@ -439,7 +462,7 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(labels[menu_module.quiet_command_id(2)], "打盹")
         self.assertEqual(labels[menu_module.quiet_command_id(3)], "趴下休息")
         self.assertEqual(labels[menu_module.CMD_RESET], "回到右下角")
-        self.assertEqual(labels[menu_module.CMD_HIDE], "隐藏小波")
+        self.assertIn("隐藏小波", labels[menu_module.CMD_HIDE])
         self.assertEqual(labels[menu_module.CMD_ABOUT], "关于小波")
         self.assertEqual(labels[menu_module.CMD_EXIT], "退出小波")
         by_id = {it.id: it for it in items}
@@ -455,12 +478,12 @@ class MenuTests(unittest.TestCase):
         quiet_tray = self._flat(menu_module.build_tray_menu(self.catalog, False, False, True, "sleep-wake"))
         quiet_tray_by_id = {it.id: it for it in quiet_tray}
         self.assertTrue(quiet_tray_by_id[menu_module.quiet_command_id(2)].checked)
-        # 「安静模式」与「手动触发动作（24）」两个子菜单
+        # 「安静模式」「手动触发动作（24）」「外观与防打扰」三个顶层子菜单
         subs = [e for e in entries if isinstance(e, menu_module.SubMenu)]
-        self.assertEqual(len(subs), 2)
+        self.assertEqual(len(subs), 3)
         quiet_sub = next(s for s in subs if s.label == "安静模式")
         manual_sub = next(s for s in subs if "24" in s.label)
-        self.assertEqual(len([e for e in manual_sub.items if isinstance(e, menu_module.MenuSeparator)]), 3)
+        self.assertEqual(len(manual_sub.items), 4)
         self.assertEqual(len([e for e in quiet_sub.items if isinstance(e, menu_module.MenuSeparator)]), 1)
         self.assertIsNone(menu_module.action_index_from_command(9999, 24))
         self.assertIsNone(menu_module.quiet_index_from_command(9999, 4))
@@ -468,111 +491,76 @@ class MenuTests(unittest.TestCase):
     def test_tray_menu_toggle_label_follows_visibility(self) -> None:
         visible = self._flat(menu_module.build_tray_menu(self.catalog, False, True, True))
         by_id = {it.id: it for it in visible}
-        self.assertEqual(by_id[menu_module.CMD_TOGGLE].label, "隐藏小波")
+        self.assertIn("隐藏小波", by_id[menu_module.CMD_TOGGLE].label)
         self.assertFalse(by_id[menu_module.CMD_TOPMOST].checked)
         self.assertTrue(by_id[menu_module.CMD_AUTOSTART].checked)
         self.assertEqual(len([it for it in visible if 1100 <= it.id < 1124]), 24)
         hidden = self._flat(menu_module.build_tray_menu(self.catalog, False, True, False))
-        self.assertEqual({it.id: it for it in hidden}[menu_module.CMD_TOGGLE].label, "显示小波")
+        self.assertIn("显示小波", {it.id: it for it in hidden}[menu_module.CMD_TOGGLE].label)
 
     def test_idle_menu_label(self) -> None:
-        self.assertEqual(self.catalog.idle.menu_label, "01 端坐（待机）")
-        self.assertEqual(self.catalog.get("meow").menu_label, "02 喵喵叫")
+        self.assertEqual(self.catalog.idle.menu_label, "端坐（待机）")
+        self.assertEqual(self.catalog.get("meow").menu_label, "喵喵叫")
 
 
 class AutostartTests(unittest.TestCase):
-    def test_create_script_escaping(self) -> None:
-        script = autostart.build_create_script(
-            Path(r"C:\Users\a'b\Startup\小波桌宠.lnk"),
-            r"C:\Py\pythonw.exe",
-            Path(r"D:\a b\xiaobo_pet.pyw"),
-            Path(r"D:\a b"),
-            Path(r"D:\a b\assets\xiaobo.ico"),
-        )
-        self.assertIn("CreateShortcut('C:\\Users\\a''b\\Startup\\小波桌宠.lnk')", script)
-        self.assertIn("$sc.TargetPath = 'C:\\Py\\pythonw.exe'", script)
-        self.assertIn("$sc.Arguments = '\"D:\\a b\\xiaobo_pet.pyw\"'", script)
-        self.assertIn("$sc.WorkingDirectory = 'D:\\a b'", script)
-        self.assertTrue(script.endswith("$sc.Save()"))
-
-    def test_encoded_command_preserves_chinese(self) -> None:
-        script = autostart.build_create_script(
-            Path(r"C:\Users\me\Startup\小波桌宠.lnk"),
-            r"C:\Py\pythonw.exe",
-            Path(r"D:\xiaobo\xiaobo-pet\xiaobo_pet.pyw"),
-            Path(r"D:\xiaobo\xiaobo-pet"),
-            Path(r"D:\xiaobo\xiaobo-pet\assets\xiaobo.ico"),
-        )
-        encoded = autostart.encode_command(script)
-        self.assertEqual(base64.b64decode(encoded).decode("utf-16le"), script)
-        fake = MagicMock(returncode=0)
-        with patch.object(autostart.subprocess, "run", return_value=fake) as run:
-            self.assertTrue(autostart._run_powershell(script))
-        args = run.call_args.args[0]
-        self.assertIn("-EncodedCommand", args)
-        self.assertNotIn("-Command", args)
-        self.assertEqual(args[args.index("-EncodedCommand") + 1], encoded)
-
-    def test_shortcut_created_under_ascii_temp_name_then_renamed(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            final = Path(tmp) / autostart.SHORTCUT_NAME
-            tmp_lnk = final.with_name("xiaobo_pet_%d.lnk" % os.getpid())
-            seen = {}
-
-            def fake_run(script):
-                seen["script"] = script
-                tmp_lnk.write_bytes(b"lnk")
-                return True
-
-            with patch.object(autostart, "shortcut_path", return_value=final):
-                with patch.object(autostart, "_run_powershell", side_effect=fake_run):
-                    self.assertTrue(autostart.set_enabled(True, ROOT))
-                self.assertNotIn(autostart.SHORTCUT_NAME, seen["script"])
-                self.assertTrue(final.exists())
-                self.assertEqual([p.name for p in Path(tmp).iterdir()], [autostart.SHORTCUT_NAME])
-                with patch.object(autostart, "_run_powershell", return_value=False):
-                    self.assertFalse(autostart.set_enabled(True, ROOT))
+    def test_build_command_source_and_frozen(self) -> None:
+        cmd = autostart.build_command(ROOT)
+        self.assertIn("xiaobo_pet.pyw", cmd)
+        fake_exe = Path(r"C:\Apps\XiaoboPet\XiaoboPet.exe")
+        with patch.object(autostart.sys, "frozen", True, create=True):
+            with patch.object(autostart.sys, "executable", str(fake_exe)):
+                self.assertEqual(autostart.launcher_exe(), str(fake_exe))
+                self.assertEqual(autostart.build_command(ROOT), '"%s"' % fake_exe)
 
     def test_launcher_exe_prefers_pythonw(self) -> None:
         exe = Path(autostart.launcher_exe())
         self.assertTrue(exe.name.lower() == "pythonw.exe" or not exe.is_absolute())
 
-    def test_frozen_shortcut_targets_exe_directly(self) -> None:
+    def test_set_enabled_writes_and_deletes_registry_and_cleans_legacy_lnk(self) -> None:
+        store = {}
+
+        class FakeKey:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_create(_root, _path, _res, _access):
+            return FakeKey()
+
+        def fake_open(_root, _path, _res, _access):
+            return FakeKey()
+
+        def fake_set(_key, name, _res, _typ, val):
+            store[name] = val
+
+        def fake_query(_key, name):
+            if name not in store:
+                raise FileNotFoundError(name)
+            return (store[name], 1)
+
+        def fake_del(_key, name):
+            if name not in store:
+                raise FileNotFoundError(name)
+            del store[name]
+
         with tempfile.TemporaryDirectory() as tmp:
-            final = Path(tmp) / autostart.SHORTCUT_NAME
-            tmp_lnk = final.with_name("xiaobo_pet_%d.lnk" % os.getpid())
-            seen = {}
-            fake_exe = Path(r"C:\Apps\XiaoboPet\XiaoboPet.exe")
-
-            def fake_run(script):
-                seen["script"] = script
-                tmp_lnk.write_bytes(b"lnk")
-                return True
-
-            with patch.object(autostart, "shortcut_path", return_value=final):
-                with patch.object(autostart, "_run_powershell", side_effect=fake_run):
-                    with patch.object(autostart.sys, "frozen", True, create=True):
-                        with patch.object(autostart.sys, "executable", str(fake_exe)):
-                            self.assertEqual(autostart.launcher_exe(), str(fake_exe))
-                            self.assertTrue(autostart.set_enabled(True, ROOT))
-            script = seen["script"]
-            self.assertIn("$sc.TargetPath = 'C:\\Apps\\XiaoboPet\\XiaoboPet.exe'", script)
-            self.assertNotIn("$sc.Arguments", script)
-            self.assertIn("$sc.WorkingDirectory = 'C:\\Apps\\XiaoboPet'", script)
-            self.assertIn("$sc.IconLocation = 'C:\\Apps\\XiaoboPet\\XiaoboPet.exe,0'", script)
-            self.assertTrue(final.exists())
-
-    def test_create_script_without_script_argument(self) -> None:
-        script = autostart.build_create_script(
-            Path(r"C:\Startup\小波桌宠.lnk"),
-            r"C:\Apps\XiaoboPet\XiaoboPet.exe",
-            None,
-            Path(r"C:\Apps\XiaoboPet"),
-            Path(r"C:\Apps\XiaoboPet\XiaoboPet.exe"),
-        )
-        self.assertNotIn("$sc.Arguments", script)
-        self.assertIn("$sc.TargetPath = 'C:\\Apps\\XiaoboPet\\XiaoboPet.exe'", script)
-        self.assertTrue(script.endswith("$sc.Save()"))
+            legacy = Path(tmp) / autostart.LEGACY_SHORTCUT_NAME
+            legacy.write_bytes(b"old")
+            with patch.object(autostart, "legacy_shortcut_path", return_value=legacy):
+                with patch.object(autostart.winreg, "CreateKeyEx", side_effect=fake_create):
+                    with patch.object(autostart.winreg, "OpenKey", side_effect=fake_open):
+                        with patch.object(autostart.winreg, "SetValueEx", side_effect=fake_set):
+                            with patch.object(autostart.winreg, "QueryValueEx", side_effect=fake_query):
+                                with patch.object(autostart.winreg, "DeleteValue", side_effect=fake_del):
+                                    self.assertFalse(autostart.is_enabled())
+                                    self.assertTrue(autostart.set_enabled(True, ROOT))
+                                    self.assertTrue(autostart.is_enabled())
+                                    self.assertFalse(legacy.exists())
+                                    self.assertTrue(autostart.set_enabled(False, ROOT))
+                                    self.assertFalse(autostart.is_enabled())
 
 
 class FakeWindow:
@@ -588,12 +576,36 @@ class FakeWindow:
         self.paints = []
         self.visible = False
         self.topmost = True
+        self.opacity = 100
+        self.scale = 100
+        self.click_through = False
+        self.hotkeys = []
         self.timers = {}
         self.destroyed = False
         self.show_activate = []
         self.moved = []
         self.events = []
         FakeWindow.created.append(self)
+
+    def set_opacity(self, percent) -> None:
+        self.opacity = percent
+
+    def set_scale(self, percent):
+        self.scale = percent
+        self.width, self.height = config_module.scaled_size(percent)
+        return (self.width, self.height)
+
+    def set_click_through(self, enabled) -> None:
+        self.click_through = bool(enabled)
+
+    def register_hotkey(self, hotkey_id, modifiers, vk) -> bool:
+        self.hotkeys.append((hotkey_id, modifiers, vk))
+        return True
+
+    def post_pack_ready(self) -> None:
+        cb = self.kwargs.get("on_pack_ready")
+        if cb is not None:
+            cb()
 
     def paint(self, buf) -> None:
         self.paints.append(bytes(buf))
@@ -618,6 +630,9 @@ class FakeWindow:
     def set_timer(self, timer_id, ms) -> None:
         self.timers[timer_id] = ms
 
+    def kill_timer(self, timer_id) -> None:
+        self.timers.pop(timer_id, None)
+
     def destroy(self) -> None:
         self.destroyed = True
         cb = self.kwargs.get("on_destroy")
@@ -633,8 +648,17 @@ class FakeTray:
         self.icon_path = icon_path
         self.tip = tip
         self.tips = [tip]
+        self.balloons = []
+        self.recreated = 0
         self.removed = False
         FakeTray.created.append(self)
+
+    def recreate(self) -> bool:
+        self.recreated += 1
+        return True
+
+    def show_balloon(self, title, text) -> None:
+        self.balloons.append((title, text))
 
     def set_tip(self, tip) -> None:
         self.tip = tip
@@ -684,7 +708,9 @@ class AppFlowTests(unittest.TestCase):
         patches = [
             patch.object(w32, "now_ms", side_effect=lambda: self.clock[0]),
             patch.object(w32, "get_work_area", return_value=WORK),
+            patch.object(w32, "get_monitor_work_area", return_value=VIRTUAL),
             patch.object(w32, "get_virtual_screen", return_value=VIRTUAL),
+            patch.object(w32, "is_fullscreen_app_active", return_value=False),
             patch.object(w32, "PetWindow", FakeWindow),
             patch.object(w32, "TrayIcon", FakeTray),
             patch.object(w32, "WinMenu", FakeWinMenu),
@@ -719,7 +745,8 @@ class AppFlowTests(unittest.TestCase):
         kw = self.window.kwargs
         self.assertEqual((kw["width"], kw["height"], kw["x"], kw["y"]), (236, 268, 1660, 764))
         self.assertEqual(kw["title"], "Xiaobo")
-        self.assertEqual(self.window.timers, {app_module.TIMER_ID: 10})
+        self.assertIn(app_module.TIMER_ANIM, self.window.timers)
+        self.assertIn(app_module.TIMER_FULLSCREEN, self.window.timers)
         self.assertTrue(self.window.visible)
         self.assertEqual(self.window.show_activate, [False])
         self.assertTrue(self.window.topmost)
@@ -748,8 +775,8 @@ class AppFlowTests(unittest.TestCase):
 
     def test_03_random_action_flow_and_return_to_idle(self) -> None:
         due = self.app.controller.next_random_at
-        self.assertGreaterEqual(due - 10000, 8000)
-        self.assertLessEqual(due - 10000, 20000)
+        self.assertGreaterEqual(due - 10000, 45000)
+        self.assertLessEqual(due - 10000, 90000)
         self.app.tick(due - 1)
         self.assertTrue(self.app.controller.is_idle)
         self.assertEqual(self.app.pack.key, "idle")
@@ -803,6 +830,12 @@ class AppFlowTests(unittest.TestCase):
             end = due + pack.total_ms
             self.clock[0] = end
             self.app.tick(end)
+            if action.key == "sleep-wake":
+                self.assertEqual(self.app.controller.current.key, "waking")
+                wpack = self.app.cache.get("waking")
+                end += wpack.total_ms
+                self.clock[0] = end
+                self.app.tick(end)
             self.assertTrue(self.app.controller.is_idle)
         self.assertEqual(set(seen), ambient)
 
@@ -829,10 +862,15 @@ class AppFlowTests(unittest.TestCase):
                 self.assertEqual(self.app.flash_text, "")
                 self.assertEqual(self.app.frame_index, 0)
                 self.assertEqual(self.window.paints[-1], self._expected(action.key, 0, action.bubble))
-                # 动作结束自动回端坐
+                # 动作结束自动回端坐（sleep-wake 先自然衔接 waking）
                 pack = self.app.cache.get(action.key)
                 self.clock[0] = now + pack.total_ms
                 self.app.tick(self.clock[0])
+                if action.key == "sleep-wake":
+                    self.assertEqual(self.app.controller.current.key, "waking")
+                    wpack = self.app.cache.get("waking")
+                    self.clock[0] += wpack.total_ms
+                    self.app.tick(self.clock[0])
                 self.assertTrue(self.app.controller.is_idle)
                 self.assertEqual(self.app.action_bubble, "")
 
@@ -955,10 +993,11 @@ class AppFlowTests(unittest.TestCase):
         kinds = [it[0] for it in menu.items]
         self.assertEqual(kinds[0], "item")
         subs = [it for it in menu.items if it[0] == "sub"]
-        self.assertEqual([it[1] for it in subs], ["安静模式", "手动触发动作（24）"])
-        child_items = [it for it in subs[1][2].items if it[0] == "item"]
-        self.assertEqual(len(child_items), 24)
-        self.assertEqual(child_items[0][2], "01 端坐（待机）")
+        self.assertEqual([it[1] for it in subs], ["安静模式", "手动触发动作（24）", "外观与防打扰"])
+        group_subs = [it for it in subs[1][2].items if it[0] == "sub"]
+        self.assertEqual(len(group_subs), 4)
+        total_actions = sum(len([x for x in g[2].items if x[0] == "item"]) for g in group_subs)
+        self.assertEqual(total_actions, 24)
         self.assertEqual(self.app.controller.current.key, "head-tilt")
         self.assertEqual(self.app.action_bubble, self.catalog.get("head-tilt").bubble)
 
@@ -968,11 +1007,11 @@ class AppFlowTests(unittest.TestCase):
         menu = self._last_root_menu()
         flat = [it for it in menu.items if it[0] == "item"]
         self.assertEqual(flat[0][1], menu_module.CMD_TOGGLE)
-        self.assertEqual(flat[0][2], "隐藏小波")
+        self.assertIn("隐藏小波", flat[0][2])
         self.assertFalse(self.app.visible)
         FakeWinMenu.next_result = menu_module.CMD_TOGGLE
         self.app.on_tray_menu()
-        self.assertEqual([it for it in self._last_root_menu().items if it[0] == "item"][0][2], "显示小波")
+        self.assertIn("显示小波", [it for it in self._last_root_menu().items if it[0] == "item"][0][2])
         self.assertTrue(self.app.visible)
         # 取消菜单（返回 None）不产生任何操作
         paints = len(self.window.paints)
@@ -1102,9 +1141,11 @@ class AppFlowTests(unittest.TestCase):
         self.assertEqual(self.app.pack.key, "working")
         self.assertEqual(self.app.action_bubble, "")
         self.assertEqual(self.app.flash_text, texts.FLASH_QUIET_ON)
-        self.assertEqual(self.window.paints[-1], self._expected("working", 0, texts.FLASH_QUIET_ON))
-        pack = self.app.cache.get("working")
         start, end = actions_module.QUIET_LOOP_RANGES["working"]
+        # 切入安静模式直接画循环起点帧，绝不闪第 0 帧
+        self.assertEqual(self.app.frame_index, start)
+        self.assertEqual(self.window.paints[-1], self._expected("working", start, texts.FLASH_QUIET_ON))
+        pack = self.app.cache.get("working")
         t = now + pack.total_ms + 600000
         self.clock[0] = t
         self.app.tick(t)
@@ -1117,7 +1158,7 @@ class AppFlowTests(unittest.TestCase):
         self.assertEqual(self.app.action_bubble, "")
         self.assertEqual(self.app.flash_text, "")
         self.assertEqual(self.window.paints[-1], self._expected("working", self.app.frame_index))
-        # 手动动作仍能播一次，播完回到「忙一会儿」循环继续安静
+        # 手动动作仍能播一次，播完回到「忙一会儿」循环起点继续安静
         self.clock[0] = t + 100
         self.app.handle_command(menu_module.action_command_id(self.catalog.index_of("reach-paw")), self.clock[0])
         self.assertEqual(self.app.controller.current.key, "reach-paw")
@@ -1130,34 +1171,42 @@ class AppFlowTests(unittest.TestCase):
         self.assertEqual(self.app.controller.current.key, "working")
         self.assertTrue(self.app.controller.is_looping)
         self.assertEqual(self.app.pack.key, "working")
-        self.assertEqual(self.app.frame_index, 0)
+        self.assertEqual(self.app.frame_index, start)
         self.assertEqual(self.app.action_bubble, "")
-        # 切换到「打盹」：同样一直循环在打盹的稳定片段里
+        # 切换到「打盹」：直接画第 55 帧；flash 过期后停用动画定时器（0 CPU 唤醒）
         switch = end_t + 100
         self.clock[0] = switch
         self.app.handle_command(menu_module.quiet_command_id(qi["sleep-wake"]), switch)
         self.assertEqual(self.app.quiet_key, "sleep-wake")
         self.assertEqual(self.app.pack.key, "sleep-wake")
-        self.assertEqual(self.window.paints[-1], self._expected("sleep-wake", 0, texts.FLASH_QUIET_ON))
-        sleep_pack = self.app.cache.get("sleep-wake")
         s2, e2 = actions_module.QUIET_LOOP_RANGES["sleep-wake"]
+        self.assertEqual(self.app.frame_index, s2)
+        self.assertEqual(self.window.paints[-1], self._expected("sleep-wake", s2, texts.FLASH_QUIET_ON))
+        sleep_pack = self.app.cache.get("sleep-wake")
         t2 = switch + sleep_pack.total_ms * 2 + 100000
         self.clock[0] = t2
         self.app.tick(t2)
         self.assertEqual(self.app.controller.current.key, "sleep-wake")
         self.assertTrue(self.app.controller.is_looping)
-        self.assertGreaterEqual(self.app.frame_index, s2)
-        self.assertLessEqual(self.app.frame_index, e2)
-        # 隐藏再显示仍回到安静模式的持续动作，不丢安静模式
+        self.assertEqual(self.app.frame_index, s2)
+        self.assertNotIn(app_module.TIMER_ANIM, self.window.timers)
+        # 隐藏时停止全部定时器，再显示仍回到安静模式第 55 帧
         self.clock[0] = t2 + 10
         self.app.hide(self.clock[0])
+        self.assertEqual(self.window.timers, {})
         self.clock[0] += 1000
         self.app.show(self.clock[0])
         self.assertTrue(self.app.quiet_mode)
         self.assertEqual(self.app.quiet_key, "sleep-wake")
-        self.assertEqual(self.app.controller.current.key, "sleep-wake")
-        self.assertEqual(self.app.pack.key, "sleep-wake")
-        # 关闭安静模式：提示并恢复 8～20 秒随机
+        self.assertEqual(self.app.frame_index, s2)
+        # 安静模式持久化：重启后保持 sleep-wake
+        app_persisted = app_module.XiaoboApp(
+            ROOT, config_dir=self.config_dir, rng=random.Random(9), logger=logging.getLogger("xiaobo-test")
+        )
+        self.assertTrue(app_persisted.quiet_mode)
+        self.assertEqual(app_persisted.quiet_key, "sleep-wake")
+        self.assertEqual(app_persisted.frame_index, s2)
+        # 关闭安静模式：提示并恢复 45～90 秒随机
         self.app.handle_command(menu_module.CMD_QUIET_OFF, self.clock[0])
         self.assertFalse(self.app.quiet_mode)
         self.assertEqual(self.app.quiet_key, "")
@@ -1168,20 +1217,43 @@ class AppFlowTests(unittest.TestCase):
         self.assertEqual(self.app.frame_index, 0)
         self.assertEqual(self.window.paints[-1], self._expected("idle", 0, texts.FLASH_QUIET_OFF))
         due = self.app.controller.next_random_at
-        self.assertGreaterEqual(due - self.clock[0], 8000)
-        self.assertLessEqual(due - self.clock[0], 20000)
+        self.assertGreaterEqual(due - self.clock[0], 45000)
+        self.assertLessEqual(due - self.clock[0], 90000)
         self.clock[0] = due
         self.app.tick(due)
         self.assertFalse(self.app.controller.is_idle)
         self.assertIn(self.app.controller.current.key, actions_module.AMBIENT_KEYS)
-        # 安静模式不持久化：重新启动默认关闭
-        app2 = app_module.XiaoboApp(
-            ROOT, config_dir=self.config_dir, rng=random.Random(9), logger=logging.getLogger("xiaobo-test")
-        )
-        self.assertFalse(app2.quiet_mode)
-        self.assertEqual(app2.quiet_key, "")
-        self.assertFalse(app2.controller.quiet_mode)
-        self.assertEqual(app2.controller.next_random_at - self.clock[0] >= 8000, True)
+
+    def test_20_anti_disturb_features_and_resilience(self) -> None:
+        # 透明度、缩放、鼠标穿透、全屏自动隐藏、托盘自愈、锁屏暂停、损坏动作隔离
+        self.app.handle_command(menu_module.CMD_OPACITY_75, self.clock[0])
+        self.assertEqual(self.window.opacity, 75)
+        self.app.handle_command(menu_module.CMD_SCALE_75, self.clock[0])
+        self.assertEqual(self.window.scale, 75)
+        self.app.handle_command(menu_module.CMD_CLICK_THROUGH, self.clock[0])
+        self.assertTrue(self.window.click_through)
+        self.assertEqual(self.tray.tip, texts.TRAY_TIP_LOCKED)
+        # 全屏自动退避与恢复
+        with patch.object(w32, "is_fullscreen_app_active", return_value=True):
+            self.app.on_timer(app_module.TIMER_FULLSCREEN)
+        self.assertFalse(self.window.visible)
+        self.assertNotIn(app_module.TIMER_ANIM, self.window.timers)
+        with patch.object(w32, "is_fullscreen_app_active", return_value=False):
+            self.app.on_timer(app_module.TIMER_FULLSCREEN)
+        self.assertTrue(self.window.visible)
+        # 锁屏停表、解锁恢复
+        self.app.on_session_lock(True)
+        self.assertNotIn(app_module.TIMER_ANIM, self.window.timers)
+        self.app.on_session_lock(False)
+        self.assertIn(app_module.TIMER_ANIM, self.window.timers)
+        # Explorer 重启托盘自愈
+        self.app.on_taskbar_created()
+        self.assertEqual(self.tray.recreated, 1)
+        # 全局老板键显隐
+        self.app.on_hotkey(w32.HOTKEY_TOGGLE_ID)
+        self.assertFalse(self.app.visible)
+        self.app.on_hotkey(w32.HOTKEY_TOGGLE_ID)
+        self.assertTrue(self.app.visible)
 
 
 if __name__ == "__main__":

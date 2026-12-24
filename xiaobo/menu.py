@@ -1,7 +1,4 @@
-"""右键菜单与托盘菜单的结构定义（纯数据，便于离线测试）。
-
-win32 层只负责把这份结构翻译成 Win32 菜单并返回被点中的命令 id。
-"""
+"""右键菜单与托盘菜单的结构定义（纯数据，便于离线测试）。"""
 
 from __future__ import annotations
 
@@ -21,6 +18,23 @@ CMD_EXIT = 1205
 CMD_TOGGLE = 1206
 CMD_QUIET_OFF = 1207
 CMD_QUIET_BASE = 1210
+
+# 外观与防打扰设置命令
+CMD_OPACITY_100 = 1300
+CMD_OPACITY_75 = 1301
+CMD_OPACITY_50 = 1302
+CMD_SCALE_75 = 1310
+CMD_SCALE_100 = 1311
+CMD_SCALE_125 = 1312
+CMD_FREQ_QUIET = 1320
+CMD_FREQ_NORMAL = 1321
+CMD_FREQ_ACTIVE = 1322
+CMD_SHOW_BUBBLES = 1330
+CMD_CLICK_THROUGH = 1331
+CMD_AUTO_HIDE_FULLSCREEN = 1332
+CMD_REMINDER_0 = 1340
+CMD_REMINDER_45 = 1341
+CMD_REMINDER_60 = 1342
 
 
 @dataclass(frozen=True)
@@ -52,7 +66,6 @@ def action_command_id(index: int) -> int:
 
 
 def action_index_from_command(cmd_id: int, count: int) -> Optional[int]:
-    """命令 id 对应到动作下标（0..count-1）；不是动作命令时返回 None。"""
     offset = cmd_id - CMD_ACTION_BASE
     if 0 <= offset < count:
         return offset
@@ -64,35 +77,26 @@ def quiet_command_id(index: int) -> int:
 
 
 def quiet_index_from_command(cmd_id: int, count: int) -> Optional[int]:
-    """命令 id 对应到安静模式持续动作下标；不是该命令时返回 None。"""
     offset = cmd_id - CMD_QUIET_BASE
     if 0 <= offset < count:
         return offset
     return None
 
 
-def _manual_action_items(catalog: ActionCatalog) -> Tuple[MenuEntry, ...]:
-    """「手动触发动作」子菜单：24 条动作全部列出，按编号顺序并用分隔线分组。"""
-    by_key = {action.key: action for action in catalog}
-    entries: List[MenuEntry] = []
-    first = True
-    for _title, keys in GROUPS:
-        if not first:
-            entries.append(SEP)
-        first = False
-        for key in keys:
-            action = by_key[key]
-            index = catalog.index_of(key)
-            entries.append(MenuItem(action_command_id(index), action.menu_label))
-    return tuple(entries)
-
-
 def _manual_submenu(catalog: ActionCatalog) -> SubMenu:
-    return SubMenu("手动触发动作（%d）" % len(catalog), _manual_action_items(catalog))
+    """按用户心智分为 4 个二级子菜单，避免单列 24 项超出一屏高度。"""
+    by_key = {action.key: action for action in catalog}
+    group_menus: List[MenuEntry] = []
+    for title, keys in GROUPS:
+        items = tuple(
+            MenuItem(action_command_id(catalog.index_of(key)), by_key[key].menu_label)
+            for key in keys
+        )
+        group_menus.append(SubMenu(title, items))
+    return SubMenu("手动触发动作（%d）" % len(catalog), tuple(group_menus))
 
 
 def _quiet_submenu(quiet_key: str) -> SubMenu:
-    """「安静模式」子菜单：关闭（正常随机）或选择一个一直维持的持续动作。"""
     entries: List[MenuEntry] = [
         MenuItem(CMD_QUIET_OFF, "关闭（正常随机）", checked=not quiet_key),
         SEP,
@@ -102,24 +106,93 @@ def _quiet_submenu(quiet_key: str) -> SubMenu:
     return SubMenu("安静模式", tuple(entries))
 
 
+def _settings_submenu(
+    *,
+    opacity: int = 100,
+    scale: int = 100,
+    frequency: str = "normal",
+    show_bubbles: bool = True,
+    click_through: bool = False,
+    auto_hide_fullscreen: bool = True,
+    reminder_minutes: int = 0,
+) -> SubMenu:
+    return SubMenu(
+        "外观与防打扰",
+        (
+            SubMenu(
+                "透明度",
+                (
+                    MenuItem(CMD_OPACITY_100, "100%（不透明）", checked=opacity == 100),
+                    MenuItem(CMD_OPACITY_75, "75%（柔和）", checked=opacity == 75),
+                    MenuItem(CMD_OPACITY_50, "50%（半透明）", checked=opacity == 50),
+                ),
+            ),
+            SubMenu(
+                "缩放大小",
+                (
+                    MenuItem(CMD_SCALE_75, "75%（小巧）", checked=scale == 75),
+                    MenuItem(CMD_SCALE_100, "100%（标准）", checked=scale == 100),
+                    MenuItem(CMD_SCALE_125, "125%（放大）", checked=scale == 125),
+                ),
+            ),
+            SubMenu(
+                "随机互动频率",
+                (
+                    MenuItem(CMD_FREQ_QUIET, "安静（90～180 秒）", checked=frequency == "quiet"),
+                    MenuItem(CMD_FREQ_NORMAL, "适中（45～90 秒）", checked=frequency == "normal"),
+                    MenuItem(CMD_FREQ_ACTIVE, "活跃（15～30 秒）", checked=frequency == "active"),
+                ),
+            ),
+            SubMenu(
+                "久坐伸懒腰提醒",
+                (
+                    MenuItem(CMD_REMINDER_0, "关闭", checked=reminder_minutes == 0),
+                    MenuItem(CMD_REMINDER_45, "每 45 分钟", checked=reminder_minutes == 45),
+                    MenuItem(CMD_REMINDER_60, "每 60 分钟", checked=reminder_minutes == 60),
+                ),
+            ),
+            SEP,
+            MenuItem(CMD_SHOW_BUBBLES, "显示动作气泡", checked=show_bubbles),
+            MenuItem(CMD_CLICK_THROUGH, "鼠标穿透并锁定位置", checked=click_through),
+            MenuItem(CMD_AUTO_HIDE_FULLSCREEN, "全屏/投屏时自动隐藏", checked=auto_hide_fullscreen),
+        ),
+    )
+
+
 def build_pet_menu(
     catalog: ActionCatalog,
     always_on_top: bool,
     autostart: bool,
     quiet_key: str = "",
+    *,
+    opacity: int = 100,
+    scale: int = 100,
+    frequency: str = "normal",
+    show_bubbles: bool = True,
+    click_through: bool = False,
+    auto_hide_fullscreen: bool = True,
+    reminder_minutes: int = 0,
 ) -> Tuple[MenuEntry, ...]:
-    """桌宠窗口的右键菜单。``quiet_key`` 为空表示未开启安静模式。"""
+    """桌宠窗口的右键菜单。"""
     return (
         MenuItem(CMD_RANDOM, "随机来一个动作"),
         _quiet_submenu(quiet_key),
-        SEP,
         _manual_submenu(catalog),
         SEP,
+        _settings_submenu(
+            opacity=opacity,
+            scale=scale,
+            frequency=frequency,
+            show_bubbles=show_bubbles,
+            click_through=click_through,
+            auto_hide_fullscreen=auto_hide_fullscreen,
+            reminder_minutes=reminder_minutes,
+        ),
         MenuItem(CMD_RESET, "回到右下角"),
         MenuItem(CMD_TOPMOST, "始终置顶", checked=always_on_top),
         MenuItem(CMD_AUTOSTART, "开机自动启动", checked=autostart),
         SEP,
-        MenuItem(CMD_HIDE, "隐藏小波"),
+        MenuItem(CMD_HIDE, "隐藏小波 (Ctrl+Alt+X)"),
         MenuItem(CMD_ABOUT, "关于小波"),
         MenuItem(CMD_EXIT, "退出小波"),
     )
@@ -131,15 +204,32 @@ def build_tray_menu(
     autostart: bool,
     visible: bool,
     quiet_key: str = "",
+    *,
+    opacity: int = 100,
+    scale: int = 100,
+    frequency: str = "normal",
+    show_bubbles: bool = True,
+    click_through: bool = False,
+    auto_hide_fullscreen: bool = True,
+    reminder_minutes: int = 0,
 ) -> Tuple[MenuEntry, ...]:
-    """托盘图标的右键菜单。``quiet_key`` 为空表示未开启安静模式。"""
-    toggle_label = "隐藏小波" if visible else "显示小波"
+    """托盘图标的右键菜单。"""
+    toggle_label = "隐藏小波 (Ctrl+Alt+X)" if visible else "显示小波 (Ctrl+Alt+X)"
     return (
         MenuItem(CMD_TOGGLE, toggle_label),
         MenuItem(CMD_RANDOM, "随机来一个动作"),
         _quiet_submenu(quiet_key),
         _manual_submenu(catalog),
         SEP,
+        _settings_submenu(
+            opacity=opacity,
+            scale=scale,
+            frequency=frequency,
+            show_bubbles=show_bubbles,
+            click_through=click_through,
+            auto_hide_fullscreen=auto_hide_fullscreen,
+            reminder_minutes=reminder_minutes,
+        ),
         MenuItem(CMD_RESET, "回到右下角"),
         MenuItem(CMD_TOPMOST, "始终置顶", checked=always_on_top),
         MenuItem(CMD_AUTOSTART, "开机自动启动", checked=autostart),
