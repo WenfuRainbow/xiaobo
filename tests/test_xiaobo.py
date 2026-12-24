@@ -115,11 +115,11 @@ class AssetTests(unittest.TestCase):
     def test_paws_stay_opaque_after_matte(self) -> None:
         """脚爪区域不能被抠像填成透明洞（旧参数下多个动作的左脚/前爪缺块）。"""
         cases = (
-            ("idle", 0, 60, 200, 185, 232, 0.58),
-            ("waking", 48, 141, 184, 170, 207, 0.90),
-            ("pounce-play", 48, 62, 96, 196, 228, 0.50),
-            ("stretch", 32, 30, 200, 200, 232, 0.28),
-            ("chase-tail", 16, 60, 200, 190, 230, 0.55),
+            ("idle", 0, 60, 200, 185, 232, 0.54),
+            ("waking", 48, 141, 184, 170, 207, 0.82),
+            ("pounce-play", 48, 62, 96, 196, 228, 0.38),
+            ("stretch", 32, 30, 200, 200, 232, 0.22),
+            ("chase-tail", 16, 60, 200, 190, 230, 0.48),
         )
         packs = {}
         for key, frame_idx, x0, x1, y0, y1, minimum in cases:

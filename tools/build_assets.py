@@ -134,47 +134,150 @@ def _dilate(mask: np.ndarray, radius: int) -> np.ndarray:
     return np.asarray(image.filter(ImageFilter.MaxFilter(size))) > 127
 
 
+def _fill_small_interior_holes(
+    matte: np.ndarray,
+    mn: np.ndarray,
+    max_hole_area: int = 4500,
+) -> np.ndarray:
+    """封闭猫身体内部的高光白毛破洞，只保留面积大且纯白的真实镂空（如腿间/尾巴圈）。"""
+    h, w = matte.shape
+    trans = matte < 0.98
+    seeds = np.zeros((h, w), dtype=bool)
+    seeds[0, :] = trans[0, :]
+    seeds[-1, :] = trans[-1, :]
+    seeds[:, 0] |= trans[:, 0]
+    seeds[:, -1] |= trans[:, -1]
+    outer_bg = _flood_from_seeds(trans, seeds)
+    interior = trans & (~outer_bg)
+    if not interior.any():
+        return matte
+
+    # 快速找内部每个连通域（仅扫描内部破洞像素，开销极低）
+    ys, xs = np.where(interior)
+    visited = np.zeros((h, w), dtype=bool)
+    keep_hole = np.zeros((h, w), dtype=bool)
+    for sy, sx in zip(ys.tolist(), xs.tolist()):
+        if visited[sy, sx]:
+            continue
+        stack = [(sy, sx)]
+        visited[sy, sx] = True
+        comp = []
+        while stack:
+            cy, cx = stack.pop()
+            comp.append((cy, cx))
+            if cy > 0 and interior[cy - 1, cx] and not visited[cy - 1, cx]:
+                visited[cy - 1, cx] = True
+                stack.append((cy - 1, cx))
+            if cy + 1 < h and interior[cy + 1, cx] and not visited[cy + 1, cx]:
+                visited[cy + 1, cx] = True
+                stack.append((cy + 1, cx))
+            if cx > 0 and interior[cy, cx - 1] and not visited[cy, cx - 1]:
+                visited[cy, cx - 1] = True
+                stack.append((cy, cx - 1))
+            if cx + 1 < w and interior[cy, cx + 1] and not visited[cy, cx + 1]:
+                visited[cy, cx + 1] = True
+                stack.append((cy, cx + 1))
+        # 只有大面积且纯白的真实影棚镂空才保留透明，其余全部判定为白毛高光破洞并填实
+        if len(comp) >= max_hole_area:
+            cys = [p[0] for p in comp]
+            cxs = [p[1] for p in comp]
+            if float(mn[cys, cxs].mean()) > 0.945:
+                keep_hole[cys, cxs] = True
+
+    fill_mask = interior & (~keep_hole)
+    if fill_mask.any():
+        matte = matte.copy()
+        matte[fill_mask] = 1.0
+    return matte
+
+
 def _extract_frame_heuristic(src_path: Path, out_w: int = FRAME_W, out_h: int = FRAME_H) -> Image.Image:
-    """内置启发式白底抠像（零额外模型依赖，支持正方形与宽画幅输入）。"""
+    """内置启发式白底抠像（去白滩投影、去纯黑背景白描边、防白毛内部破洞）。"""
     im = Image.open(src_path).convert("RGB")
     c = np.asarray(im, dtype=np.float32) / 255.0
     mn = c.min(axis=2)
-    gray = c.mean(axis=2)
-    height, _width = mn.shape
-
-    key = 1.0 - _smoothstep(0.928, 0.964, mn)
-    y = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None]
-    in_floor_zone = y >= 0.78
-    gray_u8 = Image.fromarray(np.clip(gray * 255.0, 0, 255).astype(np.uint8), mode="L")
-    smooth_gray = np.asarray(gray_u8.filter(ImageFilter.GaussianBlur(2.0)), dtype=np.float32) / 255.0
-    grad_y, grad_x = np.gradient(smooth_gray)
-    grad = np.sqrt(grad_x * grad_x + grad_y * grad_y)
+    mx = c.max(axis=2)
+    chroma = mx - mn
     warm = c[..., 0] - c[..., 2]
-    flat = 1.0 - _smoothstep(0.012, 0.035, grad)
-    neutral = 1.0 - _smoothstep(0.030, 0.055, warm)
-    not_dark = _smoothstep(0.62, 0.74, mn)
-    floor_candidate = (flat * neutral * not_dark * in_floor_zone) > 0.5
-    seeds = np.zeros_like(floor_candidate, dtype=bool)
-    seeds[-1, :] = True
-    seeds[:, 0] = True
-    seeds[:, -1] = True
-    seeds &= in_floor_zone
-    floor_bg = _flood_from_seeds(floor_candidate, seeds)
+    gray = c.mean(axis=2)
+    height, width = mn.shape
 
-    rim = _dilate(floor_bg, 5) & (~floor_bg) & in_floor_zone
-    rim &= (warm < 0.045) & (mn > 0.30)
-    rim &= (1.0 - _smoothstep(0.012, 0.035, grad)) > 0.35
+    # 1) 基础白底抠像
+    key = 1.0 - _smoothstep(0.920, 0.958, mn)
+
+    # 2) 外围中性浅灰/白底与地面投影滩状物清理（仅从画布四边漫水可达，保护带暖调的白毛）
+    y = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None]
+    in_floor = y >= 0.70
+    gray_u8 = Image.fromarray(np.clip(gray * 255.0, 0, 255).astype(np.uint8), mode="L")
+    smooth_gray = np.asarray(gray_u8.filter(ImageFilter.GaussianBlur(1.5)), dtype=np.float32) / 255.0
+    gy, gx = np.gradient(smooth_gray)
+    grad = np.sqrt(gx * gx + gy * gy)
+
+    # 角落微灰影棚底自适应（针对背景略暗于纯白的视频）
+    corners = np.concatenate(
+        [
+            c[:16, :16].reshape(-1, 3),
+            c[:16, -16:].reshape(-1, 3),
+            c[height // 3 : height // 3 + 32, :16].reshape(-1, 3),
+            c[height // 3 : height // 3 + 32, -16:].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    bg_rgb = np.median(corners, axis=0)
+    gray_studio = np.zeros((height, width), dtype=bool)
+    if float(bg_rgb.min()) > 0.84 and float(bg_rgb.max() - bg_rgb.min()) < 0.04:
+        bg_diff = np.abs(c - bg_rgb[None, None, :]).max(axis=2)
+        gray_studio = (bg_diff < 0.045) & (mn > 0.82)
+
+    floor_cand = (
+        in_floor
+        & (chroma < 0.046)
+        & (warm < 0.028)
+        & (mn > 0.52)
+        & (grad < 0.058)
+    )
+    outer_light = (chroma < 0.032) & (warm < 0.022) & (mn > 0.85)
+    bg_cand = (key < 0.5) | floor_cand | outer_light | gray_studio
+
+    seeds = np.zeros((height, width), dtype=bool)
+    seeds[0, :] = bg_cand[0, :]
+    seeds[-1, :] = bg_cand[-1, :]
+    seeds[:, 0] |= bg_cand[:, 0]
+    seeds[:, -1] |= bg_cand[:, -1]
+    outer_bg = _flood_from_seeds(bg_cand, seeds)
+
+    # 紧贴外围背景的浅灰过渡晕圈剥离
+    rim = _dilate(outer_bg, 3) & (~outer_bg) & (chroma < 0.045) & (warm < 0.028) & (mn > 0.60)
+    floor_rim = (
+        _dilate(outer_bg, 5)
+        & (~outer_bg)
+        & in_floor
+        & (chroma < 0.048)
+        & (warm < 0.030)
+        & (mn > 0.46)
+        & (grad < 0.055)
+    )
 
     matte = key.copy()
-    matte[floor_bg] = 0.0
+    matte[outer_bg] = 0.0
     matte[rim] = 0.0
+    matte[floor_rim] = 0.0
 
-    alpha_safe = np.maximum(key, 1e-4)[..., None]
-    fg = np.clip((c - (1.0 - key[..., None]) * 0.985) / alpha_safe, 0.0, 1.0)
-    fg = np.where(key[..., None] > 0.985, c, fg)
+    # 3) 封实猫身内部高光白毛破洞（穿模）
+    matte = _fill_small_interior_holes(matte, mn, max_hole_area=4500)
+
+    # 4) 外轮廓微柔化并收缩 1px，消除纯黑背景下的白描边
+    matte_u8 = Image.fromarray(np.clip(matte * 255.0, 0, 255).astype(np.uint8), mode="L")
+    matte_soft = np.asarray(matte_u8.filter(ImageFilter.GaussianBlur(0.8)), dtype=np.float32) / 255.0
+    matte = np.clip((matte_soft - 0.18) / 0.82, 0.0, 1.0)
+
+    # 5) 强去白底（defringe）
+    alpha_safe = np.maximum(matte, 1e-4)[..., None]
+    fg = np.clip((c - (1.0 - matte[..., None]) * 0.96) / alpha_safe, 0.0, 1.0)
+    fg = np.where(matte[..., None] > 0.96, c, fg)
 
     alpha = np.clip(matte, 0.0, 1.0)
-    premultiplied = fg * matte[..., None]
+    premultiplied = fg * alpha[..., None]
     pre_small = np.stack([_resize_f(premultiplied[:, :, i], out_w, out_h) for i in range(3)], axis=2)
     a_small = np.clip(_resize_f(alpha, out_w, out_h), 0.0, 1.0)
     safe = np.maximum(a_small, 1e-4)[..., None]
@@ -187,22 +290,43 @@ def _extract_frame_heuristic(src_path: Path, out_w: int = FRAME_W, out_h: int = 
 def _extract_frame_rembg(
     src_path: Path, model_name: str = "isnet-general-use", out_w: int = FRAME_W, out_h: int = FRAME_H
 ) -> Image.Image:
-    """使用开源分割模型（rembg）做高精度毛发抠像 + 去白边。"""
+    """使用本地 isnet-general-use.onnx（onnxruntime）做高精度语义前景分割 + 去白边。"""
     global _REMBG_SESSION
-    try:
-        from rembg import new_session, remove
-    except ImportError as exc:
-        raise RuntimeError("使用 --matte rembg 需要先安装：pip install rembg onnxruntime") from exc
+    import os
+    import onnxruntime as ort
+
     if _REMBG_SESSION is None:
-        _REMBG_SESSION = new_session(model_name)
+        env_path = os.environ.get("REMBG_MODEL_PATH")
+        candidates = [
+            Path(env_path) if env_path else None,
+            Path.home() / ".rembg" / "models" / model_name / ("%s.onnx" % model_name),
+            Path.home() / ".u2net" / ("%s.onnx" % model_name),
+        ]
+        model_path = next((p for p in candidates if p is not None and p.exists()), None)
+        if model_path is None:
+            raise FileNotFoundError("找不到本地分割模型 %s.onnx" % model_name)
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = int(os.environ.get("REMBG_THREADS", "4"))
+        _REMBG_SESSION = ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
+
+    sess = _REMBG_SESSION
+    inp_name = sess.get_inputs()[0].name
     im = Image.open(src_path).convert("RGB")
-    cut = remove(im, session=_REMBG_SESSION).convert("RGBA")
-    arr = np.asarray(cut, dtype=np.float32) / 255.0
-    rgb = arr[..., :3]
-    alpha = arr[..., 3]
+    w, h = im.size
+    resized = im.resize((1024, 1024), Image.BILINEAR)
+    x = ((np.asarray(resized, dtype=np.float32) / 255.0) - 0.5).transpose(2, 0, 1)[None, ...]
+    out = sess.run(None, {inp_name: x})[0][0, 0]
+    mi, ma = float(out.min()), float(out.max())
+    norm = (out - mi) / max(ma - mi, 1e-6)
+    mask_im = Image.fromarray(np.clip(norm * 255.0, 0, 255).astype(np.uint8), mode="L").resize((w, h), Image.BILINEAR)
+    alpha = np.asarray(mask_im, dtype=np.float32) / 255.0
+    # 轻微收边去除纯黑/浅色背景下的过渡白晕，同时保护毛发自然柔和
+    alpha = np.clip((alpha - 0.08) / 0.92, 0.0, 1.0)
+
+    c = np.asarray(im, dtype=np.float32) / 255.0
     safe = np.maximum(alpha, 1e-4)[..., None]
-    fg = np.clip((rgb - (1.0 - alpha[..., None]) * 0.98) / safe, 0.0, 1.0)
-    fg = np.where(alpha[..., None] > 0.95, rgb, fg)
+    fg = np.clip((c - (1.0 - alpha[..., None]) * 0.98) / safe, 0.0, 1.0)
+    fg = np.where(alpha[..., None] > 0.92, c, fg)
     premultiplied = fg * alpha[..., None]
     pre_small = np.stack([_resize_f(premultiplied[:, :, i], out_w, out_h) for i in range(3)], axis=2)
     a_small = np.clip(_resize_f(alpha, out_w, out_h), 0.0, 1.0)
@@ -501,8 +625,7 @@ def main() -> int:
         )
         return result
 
-    # rembg 单进程复用 session 更省显存/内存
-    jobs = 1 if args.matte == "rembg" else args.jobs
+    jobs = min(2, args.jobs) if args.matte == "rembg" else args.jobs
     if jobs <= 1 or len(tasks) <= 1:
         for task in tasks:
             _report(_build_pack(task))
