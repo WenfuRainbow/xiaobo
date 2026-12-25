@@ -267,16 +267,22 @@ class Controller:
         return self.current
 
     def finish_action(self, now_ms: int, exclude_keys: Collection[str] = ()) -> Action:
-        """当前动作播放结束：sleep-wake 在普通模式下自然衔接 waking，其余回到端坐或安静持续动作。"""
+        """当前动作播放结束：按自然动作链衔接（打盹/蜷睡→醒来，被拎起→落地），其余回到端坐或安静持续动作。"""
         if self.quiet_mode:
             return self._enter_quiet_loop()
-        if self.current.key == "sleep-wake" and "waking" not in exclude_keys:
-            waking = self.catalog.get("waking")
-            if waking is not None:
-                # 保留 last_random_key 为 sleep-wake，避免下一轮连续随机到打盹
-                self.current = waking
+        chain = {
+            "sleep-wake": "waking",
+            "curl-sleep": "waking",
+            "picked-up": "landed",
+        }
+        next_key = chain.get(self.current.key)
+        if next_key and next_key not in exclude_keys:
+            nxt = self.catalog.get(next_key)
+            if nxt is not None:
+                # 保留 last_random_key 为原动作，避免下一轮连续随机到同一动作
+                self.current = nxt
                 self.quiet_looping = False
-                return waking
+                return nxt
         self._go_idle(now_ms)
         return self.current
 

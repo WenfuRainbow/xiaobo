@@ -891,14 +891,19 @@ class AppFlowTests(unittest.TestCase):
                 self.assertEqual(self.app.flash_text, "")
                 self.assertEqual(self.app.frame_index, 0)
                 self.assertEqual(self.window.paints[-1], self._expected(action.key, 0, self.app.action_bubble))
-                # 动作结束自动回端坐（sleep-wake 先自然衔接 waking）
+                # 动作结束自动回端坐（打盹/蜷睡衔接醒来，被拎起衔接落地）
                 pack = self.app.cache.get(action.key)
                 self.clock[0] = now + pack.total_ms
                 self.app.tick(self.clock[0])
-                if action.key == "sleep-wake":
-                    self.assertEqual(self.app.controller.current.key, "waking")
-                    wpack = self.app.cache.get("waking")
-                    self.clock[0] += wpack.total_ms
+                chain_expected = {
+                    "sleep-wake": "waking",
+                    "curl-sleep": "waking",
+                    "picked-up": "landed",
+                }.get(action.key)
+                if chain_expected and self.catalog.has(chain_expected):
+                    self.assertEqual(self.app.controller.current.key, chain_expected)
+                    cpack = self.app.cache.get(chain_expected)
+                    self.clock[0] += cpack.total_ms
                     self.app.tick(self.clock[0])
                 self.assertTrue(self.app.controller.is_idle)
                 self.assertEqual(self.app.action_bubble, "")

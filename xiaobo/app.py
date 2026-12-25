@@ -46,6 +46,7 @@ TIMER_ANIM = 1
 TIMER_FULLSCREEN = 2
 FULLSCREEN_POLL_MS = 1500
 DRAG_LOOP_RANGE = (30, 85)
+CROSSFADE_FRAMES = 5
 
 
 class XiaoboApp:
@@ -231,6 +232,33 @@ class XiaoboApp:
         self.flash_text = text
         self.flash_until = now + int(duration_ms)
 
+    def _tail_blend_target(self, index: int):
+        """动作播到最后 5 帧（约 210ms）时，平滑交叉融合到目标首帧，消除切回端坐的瞬移割裂感。"""
+        if self.controller.is_looping or self._is_drag_looping():
+            return None
+        rem = self.pack.count - 1 - index
+        if rem >= CROSSFADE_FRAMES or rem < 0:
+            return None
+        # rem: 4 -> 0.16, 3 -> 0.33, 2 -> 0.50, 1 -> 0.67, 0 -> 0.84
+        weight = (CROSSFADE_FRAMES - rem) / float(CROSSFADE_FRAMES + 1)
+        if self.controller.quiet_mode:
+            target_key = self.controller.quiet_key
+            target_idx = self.controller.quiet_loop_range[0]
+        elif self.controller.current.key in ("sleep-wake", "curl-sleep") and self.catalog.has("waking"):
+            target_key = "waking"
+            target_idx = 0
+        elif self.controller.current.key == "picked-up" and self.catalog.has("landed"):
+            target_key = "landed"
+            target_idx = 0
+        else:
+            target_key = self.catalog.idle.key
+            target_idx = 0
+        if target_key == self.pack.key or not self.cache.has(target_key):
+            return None
+        tpack = self.cache.get(target_key)
+        tidx = max(0, min(target_idx, tpack.count - 1))
+        return (tpack.frame(tidx), tpack.width, tpack.height, weight)
+
     def _paint(self, now: int) -> None:
         if self.flash_text and now < self.flash_until:
             shown = self.flash_text
@@ -242,11 +270,13 @@ class XiaoboApp:
             self.bubbles, shown, dynamic_renderer=w32.render_dynamic_bubble
         ) if shown else None
         index = max(0, min(self.frame_index, self.pack.count - 1))
+        blend_target = self._tail_blend_target(index)
         buf = self.composer.compose(
             self.pack.frame(index),
             strip,
             frame_width=self.pack.width,
             frame_height=self.pack.height,
+            blend_target=blend_target,
         )
         self.window.paint(buf)
 
