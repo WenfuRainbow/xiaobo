@@ -51,6 +51,8 @@ ID_CHK_TOPMOST = 304
 ID_CHK_FULLSCREEN = 305
 ID_CHK_CLICK_THROUGH = 306
 ID_CHK_AUTOSTART = 307
+ID_CHK_COMPANION = 308
+ID_CHK_STROLL = 309
 
 _SendMessageW = ctypes.WINFUNCTYPE(
     w32.LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p
@@ -110,7 +112,7 @@ class SettingsDialog:
         w32._RegisterClassExW(ctypes.byref(wc))
 
         wx, wy, ww, wh = w32.get_work_area()
-        dw, dh = self._s(360), self._s(420)
+        dw, dh = self._s(372), self._s(452)
         x = wx + (ww - dw) // 2
         y = wy + (wh - dh) // 2
         self.hwnd = w32._CreateWindowExW(
@@ -179,11 +181,13 @@ class SettingsDialog:
         self._add_check("深夜作息陪伴", 20, 236, ID_CHK_NIGHT, bool(c.get("night_mode_auto", True)))
         self._add_check("始终置顶", 184, 236, ID_CHK_TOPMOST, bool(c.get("always_on_top", True)))
         self._add_check("全屏/投屏自动隐藏", 20, 266, ID_CHK_FULLSCREEN, bool(c.get("auto_hide_fullscreen", True)))
-        self._add_check("鼠标穿透锁定", 184, 266, ID_CHK_CLICK_THROUGH, bool(c.get("click_through", False)))
-        self._add_check("开机自动启动", 20, 296, ID_CHK_AUTOSTART, bool(c.get("autostart", False)))
+        self._add_check("鼠标穿透 (Ctrl+Alt+L)", 184, 266, ID_CHK_CLICK_THROUGH, bool(c.get("click_through", False)))
+        self._add_check("活跃陪伴与离开打盹", 20, 296, ID_CHK_COMPANION, bool(c.get("activity_companion", True)))
+        self._add_check("任务栏偶尔散步", 184, 296, ID_CHK_STROLL, bool(c.get("auto_stroll", True)))
+        self._add_check("开机自动启动", 20, 326, ID_CHK_AUTOSTART, bool(c.get("autostart", False)))
 
-        self._ctrl("BUTTON", "确定", BS_DEFPUSHBUTTON | WS_TABSTOP, 162, 338, 80, 30, ID_OK)
-        self._ctrl("BUTTON", "取消", BS_PUSHBUTTON | WS_TABSTOP, 252, 338, 80, 30, ID_CANCEL)
+        self._ctrl("BUTTON", "确定", BS_DEFPUSHBUTTON | WS_TABSTOP, 174, 368, 80, 30, ID_OK)
+        self._ctrl("BUTTON", "取消", BS_PUSHBUTTON | WS_TABSTOP, 264, 368, 80, 30, ID_CANCEL)
 
     def _collect(self) -> Dict[str, Any]:
         def combo_val(cid: int, opts: List[Tuple[Any, str]]):
@@ -207,6 +211,8 @@ class SettingsDialog:
             "always_on_top": chk_val(ID_CHK_TOPMOST),
             "auto_hide_fullscreen": chk_val(ID_CHK_FULLSCREEN),
             "click_through": chk_val(ID_CHK_CLICK_THROUGH),
+            "activity_companion": chk_val(ID_CHK_COMPANION),
+            "auto_stroll": chk_val(ID_CHK_STROLL),
             "autostart": chk_val(ID_CHK_AUTOSTART),
         }
 

@@ -52,6 +52,7 @@ class Controller:
 
         self.current: Action = catalog.idle
         self.last_random_key: str = ""
+        self.planned_next_key: Optional[str] = None
         self.next_random_at: int = 0
         self.quiet_mode: bool = False
         self.quiet_key: str = "idle"
@@ -146,17 +147,20 @@ class Controller:
 
     def postpone_random(self, now_ms: int) -> None:
         """资源加载失败或拖拽中推后下一次随机，防止死循环重试。"""
+        self.planned_next_key = None
         self._schedule(now_ms)
 
     def _go_idle(self, now_ms: int) -> None:
         self.current = self.catalog.idle
         self.quiet_looping = False
+        self.planned_next_key = None
         self._schedule(now_ms)
 
     def _enter_quiet_loop(self) -> Action:
         action = self.catalog.get(self.quiet_key) or self.catalog.idle
         self.current = action
         self.quiet_looping = True
+        self.planned_next_key = None
         return action
 
     def pick_random(
@@ -183,6 +187,37 @@ class Controller:
             if night_pool and self._rng.random() < 0.7:
                 return self._rng.choice(night_pool)
         return self._rng.choice(pool)
+
+    def plan_next_random(
+        self,
+        exclude_keys: Collection[str] = (),
+        hour: Optional[int] = None,
+        night_mode_auto: bool = False,
+        prefer_working: bool = False,
+    ) -> Optional[Action]:
+        """提前 2~3 秒锁定下一次待机随机动作，便于后台静默预热帧包（0ms 零延迟切换）。"""
+        excluded = set(exclude_keys)
+        if self.planned_next_key:
+            existing = self.catalog.get(self.planned_next_key)
+            if existing is not None and not existing.is_idle and existing.key not in excluded:
+                return existing
+            self.planned_next_key = None
+        if (
+            prefer_working
+            and self.last_random_key != "working"
+            and "working" not in excluded
+            and self.catalog.has("working")
+            and self._rng.random() < 0.45
+        ):
+            action = self.catalog.get("working")
+        else:
+            action = self.pick_random(
+                exclude_keys=excluded, hour=hour, night_mode_auto=night_mode_auto
+            )
+        if action is not None and not action.is_idle:
+            self.planned_next_key = action.key
+            return action
+        return None
 
     def pick_bubble_text(self, action: Action) -> str:
         """为动作挑选气泡文案（支持多变体随机台词，避免长期单一重复）。"""
@@ -214,6 +249,7 @@ class Controller:
         self.current = action
         self.last_random_key = action.key
         self.quiet_looping = False
+        self.planned_next_key = None
         return action
 
     def trigger_random(

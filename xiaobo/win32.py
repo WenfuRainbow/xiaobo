@@ -99,6 +99,13 @@ class TRACKMOUSEEVENT(ctypes.Structure):
     ]
 
 
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("dwTime", wintypes.DWORD),
+    ]
+
+
 class MSG(ctypes.Structure):
     _fields_ = [
         ("hwnd", wintypes.HWND),
@@ -258,6 +265,7 @@ _GetMonitorInfoW = _proto(user32, "GetMonitorInfoW", wintypes.BOOL, HMONITOR, ct
 _RegisterHotKey = _proto(user32, "RegisterHotKey", wintypes.BOOL, wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT)
 _UnregisterHotKey = _proto(user32, "UnregisterHotKey", wintypes.BOOL, wintypes.HWND, ctypes.c_int)
 _TrackMouseEvent = _proto(user32, "TrackMouseEvent", wintypes.BOOL, ctypes.POINTER(TRACKMOUSEEVENT))
+_GetLastInputInfo = _proto(user32, "GetLastInputInfo", wintypes.BOOL, ctypes.POINTER(LASTINPUTINFO))
 
 # ---- GDI ----
 _CreateCompatibleDC = _proto(gdi32, "CreateCompatibleDC", HDC, HDC)
@@ -410,6 +418,7 @@ else:
 
 # ---- 内核 ----
 _CreateMutexW = _proto(kernel32, "CreateMutexW", wintypes.HANDLE, ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+_GetTickCount = _proto(kernel32, "GetTickCount", wintypes.DWORD)
 _GetTickCount64 = _proto(kernel32, "GetTickCount64", ctypes.c_ulonglong)
 _CloseHandle = _proto(kernel32, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
 
@@ -514,12 +523,27 @@ TME_LEAVE = 0x00000002
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_NOREPEAT = 0x4000
+VK_L = 0x4C
 VK_X = 0x58
 HOTKEY_TOGGLE_ID = 1
+HOTKEY_CLICK_THROUGH_ID = 2
 
 
 def now_ms() -> int:
     return int(_GetTickCount64())
+
+
+def get_idle_input_ms() -> int:
+    """隐私安全地获取距离上次系统键鼠输入的毫秒数（仅读取空闲时长，绝不记录按键内容）。"""
+    lii = LASTINPUTINFO()
+    lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+    try:
+        if _GetLastInputInfo(ctypes.byref(lii)):
+            tick = int(_GetTickCount())
+            return (tick - int(lii.dwTime)) & 0xFFFFFFFF
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
 
 
 def cursor_pos() -> Tuple[int, int]:

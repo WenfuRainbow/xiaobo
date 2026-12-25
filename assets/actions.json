@@ -465,5 +465,19 @@
     ],
     "frames": 96,
     "duration_ms": 4032
+  },
+  {
+    "key": "walk",
+    "num": 35,
+    "file": "frames/walk.xbf",
+    "label": "散步",
+    "bubble": "溜达一下~",
+    "aliases": [
+      "走路",
+      "散步",
+      "walk"
+    ],
+    "frames": 96,
+    "duration_ms": 4032
   }
 ]

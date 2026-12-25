@@ -23,7 +23,7 @@ FLASH_ABOUT = "我是小波，爱随机做动作的小猫"
 BALLOON_TITLE = "小波桌宠"
 BALLOON_FIRST_RUN = "左键互动、按住拖动、右键打开设置，按 Ctrl+Alt+X 可随时显隐。"
 BALLOON_FIRST_HIDE = "小波已藏到系统托盘，点击右下角爪印或按 Ctrl+Alt+X 可重新显示。"
-BALLOON_CLICK_THROUGH_ON = "已开启鼠标穿透并锁定位置，右键托盘爪印可随时取消。"
+BALLOON_CLICK_THROUGH_ON = "已开启鼠标穿透并锁定位置，按 Ctrl+Alt+L 或右键托盘爪印可随时取消。"
 
 # 动态台词与作息文案（支持运行时原生 GDI 气泡渲染，突破 bubbles.bin 单一固定文案限制）
 MORNING_GREETING = "早安呀，新的一天加油~"
@@ -41,4 +41,5 @@ ACTION_BUBBLE_VARIANTS: Dict[str, Tuple[str, ...]] = {
     "startled": ("吓我一跳！", "呀！别突然戳我~"),
     "peek": ("在忙什么呢？", "偷偷看一眼~"),
     "curl-sleep": ("夜深了，早点睡…", "蜷成一团睡会儿…"),
+    "walk": ("溜达一下~", "巡逻桌面中~", "散散步~"),
 }

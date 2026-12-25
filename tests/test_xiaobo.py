@@ -732,6 +732,7 @@ class AppFlowTests(unittest.TestCase):
             patch.object(w32, "get_virtual_screen", return_value=VIRTUAL),
             patch.object(w32, "get_dpi_for_window", return_value=96),
             patch.object(w32, "is_fullscreen_app_active", return_value=False),
+            patch.object(w32, "get_idle_input_ms", return_value=0),
             patch.object(w32, "PetWindow", FakeWindow),
             patch.object(w32, "TrayIcon", FakeTray),
             patch.object(w32, "WinMenu", FakeWinMenu),
@@ -756,10 +757,16 @@ class AppFlowTests(unittest.TestCase):
         self.window = self.app.window
         self.tray = FakeTray.created[-1]
 
-    def _expected(self, pack_key, frame_index, bubble_text=None):
+    def _expected(self, pack_key, frame_index, bubble_text=None, flip_horizontal=False):
         pack = self.app.cache.get(pack_key)
         strip = self.bubbles.get(bubble_text) if bubble_text else None
-        return _compose(pack.frame(frame_index), strip, frame_width=pack.width, frame_height=pack.height)
+        return render_module.Composer().compose(
+            pack.frame(frame_index),
+            strip,
+            frame_width=pack.width,
+            frame_height=pack.height,
+            flip_horizontal=flip_horizontal,
+        )
 
     def test_01_startup_default_visible(self) -> None:
         self.assertEqual(len(FakeWindow.created), 1)
@@ -890,11 +897,28 @@ class AppFlowTests(unittest.TestCase):
                 self.assertIn(self.app.action_bubble, allowed_bubbles)
                 self.assertEqual(self.app.flash_text, "")
                 self.assertEqual(self.app.frame_index, 0)
-                self.assertEqual(self.window.paints[-1], self._expected(action.key, 0, self.app.action_bubble))
-                # 动作结束自动回端坐（打盹/蜷睡衔接醒来，被拎起衔接落地）
+                self.assertEqual(
+                    self.window.paints[-1],
+                    self._expected(
+                        action.key,
+                        0,
+                        self.app.action_bubble,
+                        flip_horizontal=self.app._flip_horizontal,
+                    ),
+                )
+                # 动作结束自动回端坐（打盹/蜷睡衔接醒来，被拎起衔接落地，散步走到目标点结束）
                 pack = self.app.cache.get(action.key)
-                self.clock[0] = now + pack.total_ms
-                self.app.tick(self.clock[0])
+                if action.key == actions_module.WALK_KEY and self.app._strolling:
+                    t = now
+                    for _ in range(200):
+                        t += pack.durations[0]
+                        self.clock[0] = t
+                        self.app.tick(t)
+                        if not self.app._strolling:
+                            break
+                else:
+                    self.clock[0] = now + pack.total_ms
+                    self.app.tick(self.clock[0])
                 chain_expected = {
                     "sleep-wake": "waking",
                     "curl-sleep": "waking",
@@ -1336,6 +1360,94 @@ class AppFlowTests(unittest.TestCase):
         self.app.on_dpi_change(144)
         self.assertEqual(self.app.dpi, 144)
         self.assertGreater(self.window.width, render_module.WIDTH)
+
+    def test_23_click_through_hotkey_and_idle_preheat(self) -> None:
+        # 启动时同时注册 Ctrl+Alt+X 与 Ctrl+Alt+L 热键
+        hk_ids = [item[0] for item in self.window.hotkeys]
+        self.assertIn(w32.HOTKEY_TOGGLE_ID, hk_ids)
+        self.assertIn(w32.HOTKEY_CLICK_THROUGH_ID, hk_ids)
+        self.assertFalse(self.app.click_through)
+        self.app.on_hotkey(w32.HOTKEY_CLICK_THROUGH_ID)
+        self.assertTrue(self.app.click_through)
+        self.assertTrue(self.window.click_through)
+        self.app.on_hotkey(w32.HOTKEY_CLICK_THROUGH_ID)
+        self.assertFalse(self.app.click_through)
+        self.assertFalse(self.window.click_through)
+
+        # 待机提前 3 秒自动锁定 planned_next_key 并触发后台预热
+        due = self.app.controller.next_random_at
+        self.clock[0] = due - 2000
+        with patch.object(self.app.cache, "preload_async", return_value=True) as preload:
+            self.app.tick(self.clock[0])
+            self.assertIsNotNone(self.app.controller.planned_next_key)
+            preload.assert_called_once_with(self.app.controller.planned_next_key)
+
+    def test_24_activity_companion_afk_sleep_and_wake(self) -> None:
+        # 离开超过 5 分钟自动进入蜷睡省电模式并停用动画定时器
+        with patch.object(w32, "get_idle_input_ms", return_value=app_module.AFK_SLEEP_MS + 1000):
+            self.app.on_timer(app_module.TIMER_FULLSCREEN)
+        self.assertTrue(self.app._afk_sleeping)
+        self.assertIn(self.app.controller.current.key, ("curl-sleep", "sleep-wake"))
+        self.assertNotIn(app_module.TIMER_ANIM, self.window.timers)
+
+        # 用户回到电脑前移动鼠标/按键 -> 自动唤醒并衔接 waking
+        self.clock[0] += 5000
+        with patch.object(w32, "get_idle_input_ms", return_value=200):
+            self.app.on_timer(app_module.TIMER_FULLSCREEN)
+        self.assertFalse(self.app._afk_sleeping)
+        self.assertEqual(self.app.controller.current.key, "waking")
+        self.assertIn(app_module.TIMER_ANIM, self.window.timers)
+
+    def test_25_taskbar_bottom_snap_and_horizontal_flip(self) -> None:
+        # 拖拽松手在任务栏底边 24px 内自动吸附
+        snap_y = VIRTUAL[1] + VIRTUAL[3] - self.window.height
+        self.app.on_drag_end(800, snap_y - 12)
+        self.assertEqual(self.app.y, snap_y)
+        self.assertEqual(self.window.y, snap_y)
+        # 超过 24px 不强行吸附
+        self.app.on_drag_end(800, snap_y - 60)
+        self.assertEqual(self.app.y, snap_y - 60)
+
+        # 水平镜像渲染正确性校验（2x1 像素：[A, B] -> [B, A]）
+        px_a = bytes([10, 20, 30, 255])
+        px_b = bytes([40, 50, 60, 255])
+        flipped = render_module.flip_bgra_horizontal(px_a + px_b, 2, 1)
+        self.assertEqual(flipped, px_b + px_a)
+
+    def test_26_companion_and_stroll_toggles_persist(self) -> None:
+        self.assertTrue(self.app.activity_companion)
+        self.assertTrue(self.app.auto_stroll)
+        self.app.handle_command(menu_module.CMD_ACTIVITY_COMPANION, self.clock[0])
+        self.app.handle_command(menu_module.CMD_AUTO_STROLL, self.clock[0])
+        self.assertFalse(self.app.activity_companion)
+        self.assertFalse(self.app.auto_stroll)
+        saved = json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
+        self.assertFalse(saved["activity_companion"])
+        self.assertFalse(saved["auto_stroll"])
+
+    def test_27_walk_stroll_moves_window_and_stops(self) -> None:
+        self.assertTrue(self.catalog.has("walk"))
+        start_x = self.app.x
+        t0 = self.clock[0]
+        self.app.trigger("walk", t0, manual=True)
+        self.assertTrue(self.app._strolling)
+        self.assertEqual(self.app._flip_horizontal, self.app._stroll_dir < 0)
+        # 推进动画帧直到走完目标距离并自动回到 idle
+        pack = self.app.cache.get("walk")
+        t = t0
+        moved = False
+        for _ in range(200):
+            t += pack.durations[0]
+            self.clock[0] = t
+            self.app.tick(t)
+            if self.app.x != start_x:
+                moved = True
+            if not self.app._strolling:
+                break
+        self.assertTrue(moved)
+        self.assertFalse(self.app._strolling)
+        self.assertFalse(self.app._flip_horizontal)
+        self.assertTrue(self.app.controller.is_idle)
 
 
 if __name__ == "__main__":

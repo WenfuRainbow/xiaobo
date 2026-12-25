@@ -51,6 +51,7 @@ GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "peek",
             "eat-snack",
             "cool-shades",
+            "walk",
         ),
     ),
     (
@@ -90,6 +91,8 @@ HOVER_KEYS: tuple[str, ...] = ("head-tilt", "sniff-camera", "peek")
 REMINDER_KEYS: tuple[str, ...] = ("stretch", "drink-water")
 
 IDLE_KEY = "idle"
+WALK_KEY = "walk"
+WALK_LOOP_RANGE: tuple[int, int] = (32, 92)
 
 # 安静模式可维持的持续动作：(key, 菜单标签, 循环帧范围闭区间)。
 # 实际展示时按 catalog 过滤，放进 curl-sleep 素材后自动出现在安静模式菜单里。

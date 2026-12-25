@@ -100,6 +100,8 @@ def default_state(work_area: Bounds) -> Dict[str, Any]:
         "reminder_minutes": 0,
         "sound_enabled": False,
         "night_mode_auto": True,
+        "activity_companion": True,
+        "auto_stroll": True,
         "first_run_done": False,
         "hide_tip_shown": False,
     }
@@ -131,6 +133,8 @@ def load_state(
     state["auto_hide_fullscreen"] = _bool_or(raw, "auto_hide_fullscreen", True)
     state["sound_enabled"] = _bool_or(raw, "sound_enabled", False)
     state["night_mode_auto"] = _bool_or(raw, "night_mode_auto", True)
+    state["activity_companion"] = _bool_or(raw, "activity_companion", True)
+    state["auto_stroll"] = _bool_or(raw, "auto_stroll", True)
     state["first_run_done"] = _bool_or(raw, "first_run_done", False)
     state["hide_tip_shown"] = _bool_or(raw, "hide_tip_shown", False)
 

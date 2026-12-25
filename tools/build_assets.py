@@ -83,6 +83,7 @@ ACTIONS: Tuple[Tuple[str, str, str, str, Tuple[str, ...]], ...] = (
     ("cool-shades", "32-cool-shades", "戴墨镜装酷", "小菜一碟~", ("墨镜", "装酷", "cool")),
     ("slow-blink", "33-slow-blink", "慢眨眼", "", ("眨眼", "blink")),
     ("curl-sleep", "34-curl-sleep", "蜷成一团睡", "夜深了，早点睡…", ("熟睡", "蜷睡", "curl")),
+    ("walk", "35-walk", "散步", "溜达一下~", ("走路", "散步", "walk")),
 )
 
 SMOOTH_LOOP_KEYS = {"idle", "working", "curl-sleep", "slow-blink"}
@@ -319,11 +320,13 @@ def _extract_frame_rembg(
     mi, ma = float(out.min()), float(out.max())
     norm = (out - mi) / max(ma - mi, 1e-6)
     mask_im = Image.fromarray(np.clip(norm * 255.0, 0, 255).astype(np.uint8), mode="L").resize((w, h), Image.BILINEAR)
-    alpha = np.asarray(mask_im, dtype=np.float32) / 255.0
-    # 轻微收边去除纯黑/浅色背景下的过渡白晕，同时保护毛发自然柔和
-    alpha = np.clip((alpha - 0.08) / 0.92, 0.0, 1.0)
-
+    raw_alpha = np.asarray(mask_im, dtype=np.float32) / 255.0
     c = np.asarray(im, dtype=np.float32) / 255.0
+    mn = c.min(axis=2)
+    # S 曲线陡化 + 内部封实：彻底消除猫体/道具内部半透明发虚，仅保留最外圈 1~2px 柔和毛发边
+    alpha = _smoothstep(0.18, 0.48, raw_alpha)
+    alpha = _fill_small_interior_holes(alpha, mn, max_hole_area=4500)
+
     safe = np.maximum(alpha, 1e-4)[..., None]
     fg = np.clip((c - (1.0 - alpha[..., None]) * 0.98) / safe, 0.0, 1.0)
     fg = np.where(alpha[..., None] > 0.92, c, fg)
