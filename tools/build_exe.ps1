@@ -5,6 +5,8 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
+  python -B tools/audit_assets.py --prepare
+  if ($LASTEXITCODE -ne 0) { throw "动画资源校验失败" }
   python -m PyInstaller `
     --noconfirm `
     --clean `
@@ -12,7 +14,7 @@ try {
     --windowed `
     --name XiaoboPet `
     --icon "$root\assets\xiaobo.ico" `
-    --add-data "$root\assets;assets" `
+    --add-data "$root\build\optimized\assets;assets" `
     --paths "$root" `
     --distpath "$root\dist" `
     --workpath "$root\build" `

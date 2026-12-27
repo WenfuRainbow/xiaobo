@@ -5,10 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple, Union
 
-from .actions import ActionCatalog, QUIET_ACTIONS
+from .actions import ActionCatalog
 
 CMD_RANDOM = 1000
-CMD_ACTION_BASE = 1100
+CMD_ACTION_BASE = 10000
 CMD_RESET = 1200
 CMD_TOPMOST = 1201
 CMD_AUTOSTART = 1202
@@ -105,9 +105,7 @@ def _quiet_submenu(catalog: ActionCatalog, quiet_key: str) -> SubMenu:
         MenuItem(CMD_QUIET_OFF, "关闭（正常随机）", checked=not quiet_key),
         SEP,
     ]
-    for index, (key, label, _loop_range) in enumerate(QUIET_ACTIONS):
-        if not catalog.has(key):
-            continue
+    for index, (key, label, _loop_range) in enumerate(catalog.quiet_actions):
         entries.append(MenuItem(quiet_command_id(index), label, checked=quiet_key == key))
     return SubMenu("安静模式", tuple(entries))
 

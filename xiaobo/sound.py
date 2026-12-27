@@ -6,6 +6,10 @@ import io
 import math
 import struct
 import wave
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
+
+from .actions import BEHAVIORS
 from typing import Dict, Optional
 
 try:
@@ -74,17 +78,7 @@ def _synth_chirp(f0: float, f1: float, dur: float = 0.14) -> bytes:
     return _pack_wav(samples)
 
 
-ACTION_SOUND_MAP: Dict[str, str] = {
-    "meow": "meow",
-    "petted": "purr",
-    "kneading": "purr",
-    "startled": "startled",
-    "eat-snack": "snack",
-    "drink-water": "snack",
-    "landed": "soft",
-    "milestone": "happy",
-    "cool-shades": "happy",
-}
+ACTION_SOUND_MAP = {k: v["sound"] for k, v in BEHAVIORS.items() if v.get("sound")}
 
 
 class SoundPlayer:
@@ -92,6 +86,8 @@ class SoundPlayer:
 
     def __init__(self, enabled: bool = False) -> None:
         self.enabled = bool(enabled)
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="xiaobo-sound")
+        self._busy = Lock()
         self._cache: Dict[str, bytes] = {}
 
     def _get_wav(self, kind: str) -> Optional[bytes]:
@@ -120,11 +116,27 @@ class SoundPlayer:
         kind = ACTION_SOUND_MAP.get(action_key)
         if not kind:
             return False
-        wav = self._get_wav(kind)
-        if not wav:
+        if not self._busy.acquire(blocking=False):
             return False
         try:
-            winsound.PlaySound(wav, winsound.SND_MEMORY | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+            self._pool.submit(self._play, kind)
             return True
         except RuntimeError:
+            self._busy.release()
             return False
+
+    def _play(self, kind: str) -> None:
+        try:
+            wav = self._get_wav(kind)
+            if wav and self.enabled:
+                # SND_MEMORY 仅支持同步播放，合成和播放都在专用线程完成。
+                winsound.PlaySound(wav, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+        except RuntimeError:
+            import logging
+            logging.getLogger("xiaobo").warning("音效播放失败 %s", kind)
+        finally:
+            self._busy.release()
+
+    def shutdown(self) -> None:
+        self.enabled = False
+        self._pool.shutdown(wait=False, cancel_futures=True)

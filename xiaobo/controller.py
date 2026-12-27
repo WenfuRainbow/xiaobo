@@ -13,7 +13,7 @@ from __future__ import annotations
 import random
 from typing import Collection, Optional
 
-from .actions import Action, ActionCatalog, HOVER_KEYS, QUIET_LOOP_RANGES, REMINDER_KEYS
+from .actions import tagged, Action, ActionCatalog, HOVER_KEYS, QUIET_LOOP_RANGES, REMINDER_KEYS
 from .texts import ACTION_BUBBLE_VARIANTS
 
 FREQUENCY_RANGES: dict[str, tuple[int, int]] = {
@@ -26,7 +26,7 @@ IDLE_MIN_MS, IDLE_MAX_MS = FREQUENCY_RANGES["normal"]
 HOVER_COOLDOWN_MS = 30000
 RAPID_CLICK_WINDOW_MS = 3000
 RAPID_CLICK_COUNT = 3
-NIGHT_PREFERRED_KEYS: tuple[str, ...] = ("curl-sleep", "sleep-wake", "yawn", "loaf-rest", "slow-blink")
+NIGHT_PREFERRED_KEYS = tagged("night")
 
 
 class Controller:
@@ -183,9 +183,15 @@ class Controller:
             return self.catalog.idle
         # 深夜作息感知（23:00~05:59）：提高安静/打盹/蜷睡动作权重
         if night_mode_auto and hour is not None and (hour >= 23 or hour < 6):
-            night_pool = [a for a in pool if a.key in NIGHT_PREFERRED_KEYS]
+            night_pool = [
+                a for a in self.catalog if a.key in NIGHT_PREFERRED_KEYS
+                and a.key not in excluded and a.key not in (self.last_random_key, self.current.key)
+            ]
             if night_pool and self._rng.random() < 0.7:
                 return self._rng.choice(night_pool)
+        weights = [a.spec.get("weight", 1) for a in pool]
+        if len(set(weights)) > 1:
+            return self._rng.choices(pool, weights=weights)[0]
         return self._rng.choice(pool)
 
     def plan_next_random(
@@ -195,7 +201,7 @@ class Controller:
         night_mode_auto: bool = False,
         prefer_working: bool = False,
     ) -> Optional[Action]:
-        """提前 2~3 秒锁定下一次待机随机动作，便于后台静默预热帧包（0ms 零延迟切换）。"""
+        """提前 2~3 秒锁定下一次待机随机动作，便于后台静默预热帧包。"""
         excluded = set(exclude_keys)
         if self.planned_next_key:
             existing = self.catalog.get(self.planned_next_key)
@@ -302,23 +308,35 @@ class Controller:
             self._go_idle(now_ms)
         return self.current
 
+    def should_stroll(self):
+        return self._rng.random() < 0.15
+
+    def stroll_distance(self):
+        return self._rng.randint(120, 260)
+
+    def can_interrupt(self, kind):
+        # 用户操作、落地和自然结束始终优先于自动行为。
+        if kind in ("auto", "reminder", "hover", "sleep") and not self.is_looping:
+            return self.current.spec.get("interruptible", True)
+        return True
+
+    def next_key(self, exclude_keys=()):
+        if self.quiet_mode:
+            return self.quiet_key
+        key = self.current.successor
+        if key and self.catalog.has(key) and key not in exclude_keys:
+            return key
+        return self.catalog.idle.key
+
     def finish_action(self, now_ms: int, exclude_keys: Collection[str] = ()) -> Action:
         """当前动作播放结束：按自然动作链衔接（打盹/蜷睡→醒来，被拎起→落地），其余回到端坐或安静持续动作。"""
         if self.quiet_mode:
             return self._enter_quiet_loop()
-        chain = {
-            "sleep-wake": "waking",
-            "curl-sleep": "waking",
-            "picked-up": "landed",
-        }
-        next_key = chain.get(self.current.key)
-        if next_key and next_key not in exclude_keys:
-            nxt = self.catalog.get(next_key)
-            if nxt is not None:
-                # 保留 last_random_key 为原动作，避免下一轮连续随机到同一动作
-                self.current = nxt
-                self.quiet_looping = False
-                return nxt
+        target = self.catalog.get(self.next_key(exclude_keys))
+        if not target.is_idle:
+            self.current = target
+            self.quiet_looping = False
+            return target
         self._go_idle(now_ms)
         return self.current
 

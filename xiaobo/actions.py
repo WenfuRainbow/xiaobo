@@ -7,105 +7,36 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional
 
-# 按用户心智划分的右键菜单分组（包含现有 24 动作及预留的 10 个扩展动作；
-# 运行时只展示 actions.json 中实际存在的动作，未归类的自定义动作自动归入「更多动作」）。
-GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (
-        "卖萌日常",
-        (
-            "meow",
-            "head-tilt",
-            "kneading",
-            "wash-face",
-            "scratch-ear",
-            "airplane-ears",
-            "petted",
-            "slow-blink",
-        ),
-    ),
-    (
-        "慵懒休息",
-        (
-            "idle",
-            "stretch",
-            "yawn",
-            "sleep-wake",
-            "loaf-rest",
-            "waking",
-            "curl-sleep",
-        ),
-    ),
-    (
-        "元气互动",
-        (
-            "paw-wave",
-            "roll-over",
-            "pounce-play",
-            "shake-head",
-            "chase-tail",
-            "sniff-camera",
-            "reach-paw",
-            "picked-up",
-            "landed",
-            "startled",
-            "peek",
-            "eat-snack",
-            "cool-shades",
-            "walk",
-        ),
-    ),
-    (
-        "工作陪伴",
-        (
-            "working",
-            "making",
-            "milestone",
-            "connecting",
-            "waiting",
-            "drink-water",
-        ),
-    ),
-)
-
-# 挂机时自动随机的动作候选（只挑安静、自然、不带剧烈突变的日常动作；
-# 实际生效列表取与当前 catalog 的交集）。
-AMBIENT_KEYS: tuple[str, ...] = (
-    "meow",
-    "stretch",
-    "wash-face",
-    "head-tilt",
-    "kneading",
-    "yawn",
-    "sleep-wake",
-    "scratch-ear",
-    "loaf-rest",
-    "airplane-ears",
-    "slow-blink",
-    "eat-snack",
-)
-
-# 鼠标悬停微交互动作候选（取与 catalog 交集）
-HOVER_KEYS: tuple[str, ...] = ("head-tilt", "sniff-camera", "peek")
-
-# 久坐/喝水提醒轮换动作候选（取与 catalog 交集）
-REMINDER_KEYS: tuple[str, ...] = ("stretch", "drink-water")
-
+# 构建工具与运行时共享同一份动作定义。缺少素材的预留项不会进入菜单。
 IDLE_KEY = "idle"
 WALK_KEY = "walk"
-WALK_LOOP_RANGE: tuple[int, int] = (32, 92)
-
-# 安静模式可维持的持续动作：(key, 菜单标签, 循环帧范围闭区间)。
-# 实际展示时按 catalog 过滤，放进 curl-sleep 素材后自动出现在安静模式菜单里。
-QUIET_ACTIONS: tuple[tuple[str, str, tuple[int, int]], ...] = (
-    ("idle", "端坐", (0, 95)),
-    ("working", "忙一会儿", (42, 60)),
-    ("sleep-wake", "打盹", (55, 55)),
-    ("loaf-rest", "趴下休息", (55, 55)),
-    ("curl-sleep", "蜷成一团睡", (72, 92)),
+BEHAVIORS = json.loads(
+    (Path(__file__).resolve().parents[1] / "assets" / "behaviors.json").read_text(encoding="utf-8")
 )
-QUIET_LOOP_RANGES: dict[str, tuple[int, int]] = {
-    key: loop_range for key, _label, loop_range in QUIET_ACTIONS
-}
+
+
+def tagged(tag: str) -> tuple[str, ...]:
+    return tuple(k for k, spec in BEHAVIORS.items() if tag in spec.get("tags", ()))
+
+
+_titles = dict.fromkeys(
+    spec.get("group", "更多动作")
+    for spec in sorted(BEHAVIORS.values(), key=lambda b: b.get("group_order", 100))
+)
+GROUPS = tuple(
+    (title, tuple(k for k, spec in BEHAVIORS.items() if spec.get("group", "更多动作") == title))
+    for title in _titles
+)
+AMBIENT_KEYS = tagged("ambient")
+HOVER_KEYS = tagged("hover")
+REMINDER_KEYS = tagged("reminder")
+WALK_LOOP_RANGE = tuple(BEHAVIORS[WALK_KEY]["loop"])
+QUIET_ACTIONS = tuple(
+    (key, spec["label"], tuple(spec["quiet"]))
+    for key, spec in sorted(BEHAVIORS.items(), key=lambda pair: pair[1].get("quiet_order", 100))
+    if "quiet" in spec
+)
+QUIET_LOOP_RANGES = {key: bounds for key, _, bounds in QUIET_ACTIONS}
 
 
 @dataclass(frozen=True)
@@ -118,6 +49,14 @@ class Action:
     label: str
     bubble: str
     aliases: tuple[str, ...] = ()
+
+    @property
+    def spec(self) -> dict:
+        return BEHAVIORS.get(self.key, {})
+
+    @property
+    def successor(self) -> Optional[str]:
+        return self.spec.get("next")
 
     @property
     def is_idle(self) -> bool:
@@ -156,6 +95,13 @@ class ActionCatalog:
             if start < 0 or end < start:
                 raise ValueError("QUIET_ACTIONS 循环帧范围无效：%s %s" % (key, (start, end)))
 
+        for action in items:
+            weight = action.spec.get("weight", 1)
+            if not isinstance(weight, (int, float)) or not 0 < weight <= 1e6:
+                raise ValueError("动作权重无效：" + action.key)
+            path = Path(action.file)
+            if path.is_absolute() or path.drive or ".." in path.parts:
+                raise ValueError("帧包路径必须位于 assets 下")
         self.actions: tuple[Action, ...] = tuple(sorted(items, key=lambda a: a.num))
         self._by_key = {a.key: a for a in self.actions}
         self._by_num = {a.num: a for a in self.actions}

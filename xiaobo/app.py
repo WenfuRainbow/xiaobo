@@ -21,6 +21,7 @@ from .actions import load_catalog
 from .bubbles import load_bubbles
 from .controller import Controller
 from .frames import FrameCache
+from .playback import Request, Requests, Timeline, seam
 from .render import Composer, HEIGHT, WIDTH
 from .texts import (
     BALLOON_CLICK_THROUGH_ON,
@@ -45,13 +46,14 @@ from .texts import (
 TIMER_ANIM = 1
 TIMER_FULLSCREEN = 2
 FULLSCREEN_POLL_MS = 1500
-DRAG_LOOP_RANGE = (30, 85)
+TIMER_TRAY = 3
+DRAG_LOOP_RANGE = tuple(actions_module.BEHAVIORS["picked-up"]["loop"])
 CROSSFADE_FRAMES = 3
 PREHEAT_LEAD_MS = 3000
 AFK_SLEEP_MS = 300_000
 ACTIVE_WORK_MS = 180_000
 TASKBAR_SNAP_PX = 24
-STROLL_SPEED_PX = 3
+STROLL_SPEED_PX_SEC = 72
 
 
 class XiaoboApp:
@@ -115,9 +117,13 @@ class XiaoboApp:
         self._stroll_dir = 1
         self._stroll_target_x = self.x
         self._flip_horizontal = False
-        self._pending_key: Optional[str] = None
-        self._pending_manual = False
+        self.requests = Requests()
+        self._polling = False
+        self._closed = False
+        self._tray_retry = False
+        self._icon_path = str(assets / "xiaobo.ico")
 
+        self._idle = self.cache.get("idle")
         now = self.now()
         saved_quiet = str(state.get("quiet_key", ""))
         if saved_quiet and saved_quiet in actions_module.QUIET_LOOP_RANGES:
@@ -127,28 +133,41 @@ class XiaoboApp:
                 self.frame_index = self.controller.quiet_loop_range[0]
             except Exception as exc:  # noqa: BLE001
                 self.log.warning("恢复安静模式动作失败，回退端坐：%s", exc)
-                self.pack = self.cache.get("idle")
+                self.pack = self._idle
                 self.controller.start(now)
                 self.frame_index = 0
         else:
-            self.pack = self.cache.get("idle")
+            self.pack = self._idle
             self.controller.start(now)
             self.frame_index = 0
 
+        self.cache.peek(self.pack.key, activate=True)
+        self._release_unused_frames()
+        self.controller.schedule_next_reminder(now)
         self.frame_started_at = now
         self.action_bubble = ""
         self.flash_text = ""
         self.flash_until = 0
         self.tray = None
 
-        icon_path = str(assets / "xiaobo.ico")
+        try:
+            self._start_window(now)
+        except BaseException:
+            try:
+                if getattr(self, "window", None):
+                    self.window.destroy()
+            finally:
+                self.on_destroy()
+            raise
+
+    def _start_window(self, now):
         self.window = w32.PetWindow(
             title="Xiaobo",
             width=WIDTH,
             height=HEIGHT,
             x=self.x,
             y=self.y,
-            icon_path=icon_path,
+            icon_path=self._icon_path,
             on_click=self.on_click,
             on_drag_start=self.on_drag_start,
             on_drag_move=self.on_drag_move,
@@ -167,6 +186,8 @@ class XiaoboApp:
             on_destroy=self.on_destroy,
             on_error=self.on_error,
         )
+        if hasattr(self.window, "drawing_surface"):
+            self.composer.bind(self.window.drawing_surface())
         self.dpi = w32.get_dpi_for_window(self.window.hwnd)
         self.window.set_opacity(self.opacity)
         new_w, new_h = self.window.set_scale(self.scale, dpi=self.dpi)
@@ -185,20 +206,18 @@ class XiaoboApp:
         self.window.set_topmost(self.always_on_top)
         if self.click_through:
             self.window.set_click_through(True)
-        if not self.window.register_hotkey(
+        self._toggle_ok = self.window.register_hotkey(
             w32.HOTKEY_TOGGLE_ID, w32.MOD_CONTROL | w32.MOD_ALT | w32.MOD_NOREPEAT, w32.VK_X
-        ):
+        )
+        if not self._toggle_ok:
             self.log.info("全局热键 Ctrl+Alt+X 注册失败（可能被其他程序占用）")
-        if not self.window.register_hotkey(
+        self._unlock_ok = self.window.register_hotkey(
             w32.HOTKEY_CLICK_THROUGH_ID, w32.MOD_CONTROL | w32.MOD_ALT | w32.MOD_NOREPEAT, w32.VK_L
-        ):
+        )
+        if not self._unlock_ok:
             self.log.info("全局热键 Ctrl+Alt+L 注册失败（可能被其他程序占用）")
 
-        try:
-            self.tray = w32.TrayIcon(self.window.hwnd, icon_path, self._tray_tip())
-        except Exception as exc:  # noqa: BLE001 - 托盘不可用时桌宠仍可运行
-            self.tray = None
-            self.log.warning("托盘图标创建失败：%s", exc)
+        self._restore_tray()
 
         self._paint(now)
         self.window.show(activate=False)
@@ -232,15 +251,10 @@ class XiaoboApp:
             self.tray.set_tip(self._tray_tip())
 
     def _is_rendering_active(self) -> bool:
-        return self.visible and not self._auto_hidden_fullscreen and not self._session_locked
+        return not self._closed and self.visible and not self._auto_hidden_fullscreen and not self._session_locked
 
     def now(self) -> int:
         return w32.now_ms()
-
-    def _loop_start_frame(self) -> int:
-        if self.controller.quiet_mode and self.controller.is_looping:
-            return self.controller.quiet_loop_range[0]
-        return 0
 
     def _flash(self, text: str, duration_ms: int, now: int) -> None:
         if text not in self.bubbles:
@@ -249,32 +263,37 @@ class XiaoboApp:
         self.flash_text = text
         self.flash_until = now + int(duration_ms)
 
-    def _tail_blend_target(self, index: int):
-        """动作播到最后 5 帧（约 210ms）时，平滑交叉融合到目标首帧，消除切回端坐的瞬移割裂感。"""
-        if self.controller.is_looping or self._is_drag_looping():
+    def _timeline(self, now):
+        intro = self._is_drag_looping() or self._is_stroll_looping()
+        segment = None
+        if intro:
+            segment = self.controller.current.spec["loop"]
+        elif self.controller.is_looping:
+            segment = self.controller.quiet_loop_range if self.quiet_mode else (0, self.pack.count-1)
+        return Timeline.for_action(self.pack, now-self.frame_started_at, segment=segment, intro=intro)
+
+    def _next_key(self):
+        return self.controller.next_key(self.cache.broken_keys)
+
+    def _tail_blend_target(self, index):
+        if self._is_drag_looping() or self._is_stroll_looping():
+            start, end = self.controller.current.spec["loop"]
+            return seam(self.pack, index, end, self._flip_horizontal, start)
+        if self.controller.is_looping:
+            if self.quiet_mode and not self.controller.is_idle:
+                start, end = self.controller.quiet_loop_range
+                return seam(self.pack, index, end, start=start)
             return None
-        rem = self.pack.count - 1 - index
-        if rem >= CROSSFADE_FRAMES or rem < 0:
+        remaining = self.pack.count-1-index
+        if remaining >= CROSSFADE_FRAMES:
             return None
-        # rem: 4 -> 0.16, 3 -> 0.33, 2 -> 0.50, 1 -> 0.67, 0 -> 0.84
-        weight = (CROSSFADE_FRAMES - rem) / float(CROSSFADE_FRAMES + 1)
-        if self.controller.quiet_mode:
-            target_key = self.controller.quiet_key
-            target_idx = self.controller.quiet_loop_range[0]
-        elif self.controller.current.key in ("sleep-wake", "curl-sleep") and self.catalog.has("waking"):
-            target_key = "waking"
-            target_idx = 0
-        elif self.controller.current.key == "picked-up" and self.catalog.has("landed"):
-            target_key = "landed"
-            target_idx = 0
-        else:
-            target_key = self.catalog.idle.key
-            target_idx = 0
-        if target_key == self.pack.key or not self.cache.has(target_key):
+        key = self._next_key()
+        target = self.cache.peek(key)
+        if not target:
             return None
-        tpack = self.cache.get(target_key)
-        tidx = max(0, min(target_idx, tpack.count - 1))
-        return (tpack.frame(tidx), tpack.width, tpack.height, weight)
+        start = (self.controller.quiet_loop_range[0] if self.quiet_mode else
+                 self.catalog.get(key).spec.get("entry", 0))
+        return target, start, (CROSSFADE_FRAMES-remaining)/(CROSSFADE_FRAMES+1), False
 
     def _paint(self, now: int) -> None:
         if self.flash_text and now < self.flash_until:
@@ -288,14 +307,7 @@ class XiaoboApp:
         ) if shown else None
         index = max(0, min(self.frame_index, self.pack.count - 1))
         blend_target = self._tail_blend_target(index)
-        buf = self.composer.compose(
-            self.pack.frame(index),
-            strip,
-            frame_width=self.pack.width,
-            frame_height=self.pack.height,
-            blend_target=blend_target,
-            flip_horizontal=self._flip_horizontal,
-        )
+        buf = self.composer.present(self.pack, index, strip, now, self._flip_horizontal, blend_target)
         self.window.paint(buf)
 
     def _is_near_taskbar_bottom(self) -> bool:
@@ -316,12 +328,13 @@ class XiaoboApp:
         right_room = max_x - self.x
         if right_room >= 120 and (right_room >= left_room or left_room < 120):
             direction = 1
-            dist = min(right_room, self.controller._rng.randint(120, 260))
+            dist = min(right_room, self.controller.stroll_distance())
         elif left_room >= 120:
             direction = -1
-            dist = min(left_room, self.controller._rng.randint(120, 260))
+            dist = min(left_room, self.controller.stroll_distance())
         else:
             return False
+        self._stroll_origin = self.x
         self._strolling = True
         self._stroll_dir = direction
         self._stroll_target_x = max(min_x, min(max_x, self.x + direction * dist))
@@ -335,46 +348,10 @@ class XiaoboApp:
         if was and save:
             self._save_config()
 
-    def _enter_action(self, action, now: int, pack=None, bubble_override: Optional[str] = None) -> None:
-        self._afk_sleeping = False
-        if action.key != actions_module.WALK_KEY:
-            self._stop_stroll(save=False)
-        self.pack = pack if pack is not None else self.cache.get(action.key)
-        self.frame_index = 0
-        self.frame_started_at = now
-        if bubble_override is not None:
-            self.action_bubble = bubble_override
-        else:
-            self.action_bubble = self.controller.pick_bubble_text(action)
-        self.sound.play_for_action(action.key)
-        # 链式动作后台静默预热，让下一段衔接 0ms 零卡顿
-        if action.key in ("sleep-wake", "curl-sleep") and self.catalog.has("waking"):
-            self.cache.preload_async("waking")
-        elif action.key == "picked-up" and self.catalog.has("landed"):
-            self.cache.preload_async("landed")
-        elif action.key == actions_module.WALK_KEY and self.auto_stroll and not self._strolling:
-            self._start_stroll()
-
-    def _enter_quiet_loop(self, action, now: int, pack=None) -> None:
-        """切到安静模式的持续动作循环：直接从循环起点帧开始，绝不闪第 0 帧。"""
-        self.pack = pack if pack is not None else self.cache.get(action.key)
-        self.frame_index = self.controller.quiet_loop_range[0]
-        self.frame_started_at = now
-        self.action_bubble = ""
-
-    def _finish_action(self, now: int) -> None:
-        self.controller.finish_action(now, exclude_keys=self.cache.broken_keys)
-        action = self.controller.current
-        try:
-            self.pack = self.cache.get(action.key)
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning("回退动作加载失败 %s：%s", action.key, exc)
-            self.controller.reset_idle(now)
-            self.pack = self.cache.get(self.catalog.idle.key)
-            action = self.controller.current
-        self.frame_index = self._loop_start_frame()
-        self.frame_started_at = now
-        self.action_bubble = "" if self.controller.is_looping else action.bubble
+    def _finish_action(self, now):
+        key = self._next_key()
+        kind = "resume" if self.quiet_mode else ("return" if key == "idle" else "chain")
+        self._request(key, now, kind)
 
     # ---- 动态单发定时（极低功耗） ----
 
@@ -388,10 +365,14 @@ class XiaoboApp:
             else:
                 self.window.set_timer(TIMER_ANIM, delay)
 
-        if self.visible and not self._session_locked and (self.auto_hide_fullscreen or self.activity_companion):
-            self.window.set_timer(TIMER_FULLSCREEN, FULLSCREEN_POLL_MS)
-        else:
-            self.window.kill_timer(TIMER_FULLSCREEN)
+        # SetTimer 同 ID 会重新计时。系统检测只在启停状态改变时更新。
+        poll = self.visible and not self._session_locked and (self.auto_hide_fullscreen or self.activity_companion)
+        if poll != self._polling:
+            if poll:
+                self.window.set_timer(TIMER_FULLSCREEN, FULLSCREEN_POLL_MS)
+            else:
+                self.window.kill_timer(TIMER_FULLSCREEN)
+            self._polling = poll
 
     def _is_drag_looping(self) -> bool:
         return self._dragging and self.controller.current.key == "picked-up"
@@ -405,48 +386,33 @@ class XiaoboApp:
         delays = []
         if self.flash_text and now < self.flash_until:
             delays.append(max(10, self.flash_until - now))
-        if self._is_drag_looping():
-            s, e = DRAG_LOOP_RANGE
-            e = min(e, self.pack.count - 1)
-            frame_delay = self.pack.next_frame_delay_ms(
-                now - self.frame_started_at, loop=True, start=s, end=e
-            )
-            if frame_delay is not None:
-                delays.append(frame_delay)
-        elif self._is_stroll_looping():
-            s, e = actions_module.WALK_LOOP_RANGE
-            s = min(s, self.pack.count - 1)
-            e = min(e, self.pack.count - 1)
-            frame_delay = self.pack.next_frame_delay_ms(
-                now - self.frame_started_at, loop=True, start=s, end=e
-            )
-            if frame_delay is not None:
-                delays.append(frame_delay)
-        elif self.controller.is_looping:
-            if self.controller.quiet_mode:
-                start, end = self.controller.quiet_loop_range
-            else:
-                start, end = 0, self.pack.count - 1
-            frame_delay = self.pack.next_frame_delay_ms(
-                now - self.frame_started_at, loop=True, start=start, end=end
-            )
-            if frame_delay is not None:
-                delays.append(frame_delay)
-        else:
-            frame_delay = self.pack.next_frame_delay_ms(now - self.frame_started_at, loop=False)
-            if frame_delay is not None:
-                delays.append(frame_delay)
-
-        if self.controller.is_idle and not self.quiet_mode and not self._dragging:
-            delays.append(max(10, self.controller.next_random_at - now))
-        if self.controller.reminder_minutes > 0 and self.controller.next_reminder_at > 0:
-            delays.append(max(10, self.controller.next_reminder_at - now))
+        timeline = self._timeline(now)
+        delay = timeline.delay(self.pack)
+        holding_end = (self.requests.current or self._dragging) and timeline.index(self.pack) >= self.pack.count
+        if delay is not None and not holding_end:
+            if self.controller.is_looping and self.controller.is_idle:
+                delay = max(84, delay)
+            delays.append(delay)
+        left = self.composer.transition_left(now)
+        if left or self.composer.transitioning:
+            delays.append(max(10, min(42, left)))
+        if not self.requests.current and not self._dragging:
+            if self.controller.is_idle and not self.quiet_mode:
+                due = self.controller.next_random_at - now
+                if not self.controller.planned_next_key and due > PREHEAT_LEAD_MS:
+                    due -= PREHEAT_LEAD_MS
+                delays.append(max(10, due))
+            if self.controller.next_reminder_at > 0:
+                delays.append(max(10, self.controller.next_reminder_at-now))
         return min(delays) if delays else None
 
     # ---- 定时推进与异步加载 ----
 
     def on_timer(self, timer_id: int = TIMER_ANIM) -> None:
         now = self.now()
+        if timer_id == TIMER_TRAY:
+            self._restore_tray()
+            return
         if timer_id == TIMER_FULLSCREEN:
             self._check_fullscreen(now)
             self._check_activity_companion(now)
@@ -460,6 +426,7 @@ class XiaoboApp:
             or not self._is_rendering_active()
             or self.quiet_mode
             or self._dragging
+            or self.requests.current
         ):
             return
         idle_ms = w32.get_idle_input_ms()
@@ -476,31 +443,15 @@ class XiaoboApp:
                 else "sleep-wake"
             )
             if self.catalog.has(sleep_key) and not self.cache.is_broken(sleep_key):
-                try:
-                    pack = self.cache.get(sleep_key)
-                    self._stop_stroll(save=False)
-                    self.controller.trigger(sleep_key, now)
-                    self.pack = pack
-                    loop_range = actions_module.QUIET_LOOP_RANGES.get(sleep_key, (0, pack.count - 1))
-                    self.frame_index = min(loop_range[0], pack.count - 1)
-                    self.frame_started_at = now
-                    self.action_bubble = ""
-                    self.flash_text = ""
-                    self._afk_sleeping = True
-                    self._paint(now)
-                    self._reschedule_timers(now)
-                    if self.catalog.has("waking"):
-                        self.cache.preload_async("waking")
-                except Exception as exc:  # noqa: BLE001
-                    self.log.warning("离开打盹加载失败 %s：%s", sleep_key, exc)
-        elif self._afk_sleeping and idle_ms < 2000:
+                self._request(sleep_key, now, "sleep")
+        elif self._afk_sleeping and idle_ms < 15000:
             self._afk_sleeping = False
             self._active_since_ms = now
             if self.catalog.has("waking") and not self.cache.is_broken("waking"):
                 self.trigger("waking", now, manual=False)
             else:
                 self.controller.reset_idle(now)
-                self.pack = self.cache.get(self.catalog.idle.key)
+                self.pack = self.cache.peek("idle", activate=True)
                 self.frame_index = 0
                 self.frame_started_at = now
                 self._paint(now)
@@ -511,6 +462,8 @@ class XiaoboApp:
             return
         fs = w32.is_fullscreen_app_active()
         if fs and not self._auto_hidden_fullscreen:
+            self.requests.current = None
+            self._dragging = False
             self._auto_hidden_fullscreen = True
             self.window.hide()
             self.window.kill_timer(TIMER_ANIM)
@@ -520,58 +473,101 @@ class XiaoboApp:
             self.window.show(activate=False)
             self._reschedule_timers(now)
 
-    def _start_or_preload(self, key: str, now: int, manual: bool) -> bool:
-        """命中缓存时同步切换；未命中时后台异步加载，不卡主线程。"""
-        if self.cache.is_broken(key):
-            return False
-        if self.cache.has(key):
-            return self._apply_loaded_action(key, now, manual)
-        self._pending_key = key
-        self._pending_manual = manual
-        started = self.cache.preload_async(key, on_done=self._on_async_load_done)
-        if not started and self.cache.has(key):
-            self._pending_key = None
-            return self._apply_loaded_action(key, now, manual)
-        return False
-
-    def _on_async_load_done(self, _key: str, _ok: bool) -> None:
-        self.window.post_pack_ready()
-
-    def on_pack_ready(self) -> None:
-        key = self._pending_key
-        manual = self._pending_manual
-        self._pending_key = None
-        if not key or not self._is_rendering_active():
+    def _request(self, key, now, kind, text=""):
+        """所有切换都在资源就绪后提交。拖动时禁止低优先级事件抢占。"""
+        if self._closed or (self._dragging and kind != "drag"):
             return
-        now = self.now()
-        if self.cache.has(key):
-            self._apply_loaded_action(key, now, manual)
+        if not self.controller.can_interrupt(kind):
+            self._reschedule_timers(now)
+            return
+        if not self.catalog.has(key) or self.cache.is_broken(key):
+            self._load_failed(kind, now)
+            return
+        req = Request(key, kind, text)
+        pack = self.requests.submit(req, self.cache, self.window.post_pack_ready)
+        if pack:
+            self._commit(req, pack, now)
         else:
-            self.controller.postpone_random(now)
             self._reschedule_timers(now)
 
-    def _apply_loaded_action(self, key: str, now: int, manual: bool) -> bool:
-        try:
-            pack = self.cache.get(key)
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning("加载动作帧包失败 %s：%s", key, exc)
-            self.controller.postpone_random(now)
-            return False
-        action = self.controller.trigger(key, now)
-        self.flash_text = ""
-        if action.is_idle:
-            self.pack = pack
-            self.frame_index = self._loop_start_frame()
-            self.frame_started_at = now
-            self.action_bubble = ""
-            if manual:
-                self._flash(FLASH_IDLE, 1600, now)
+    def _load_failed(self, kind, now):
+        self.requests.current = None
+        self.controller.postpone_random(now)
+        if kind in ("resume", "restore", "return", "chain", "land", "wake", "walk_end"):
+            self.controller.set_quiet(False, now)
+            self._commit(Request("idle", "return"), self.cache.peek("idle", activate=True), now)
         else:
-            self._enter_action(action, now, pack=pack)
+            self._reschedule_timers(now)
+
+    def on_pack_ready(self):
+        result = self.requests.take()
+        if not result or self._closed:
+            return
+        request, ok = result
+        now = self.now()
+        if request.kind == "sleep" and w32.get_idle_input_ms() < AFK_SLEEP_MS:
+            self._reschedule_timers(now)
+            return
+        pack = self.cache.peek(request.key, activate=True) if ok else None
+        if pack:
+            self._commit(request, pack, now)
+        else:
+            self._load_failed(request.kind, now)
+
+    def _release_unused_frames(self):
+        start, end = self.controller.quiet_loop_range
+        if self._afk_sleeping or (self.quiet_mode and self.controller.is_looping and start == end):
+            self.pack = self.cache.hold_still(self.pack, self.frame_index)
+
+    def _commit(self, req, pack, now):
+        key, kind = req.key, req.kind
+        # 自然结束由尾帧淡化；打断、落地、散步结束从当前显示的图像过渡。
+        self.composer.cancel_transition()
+        if self._is_rendering_active() and kind not in ("return", "resume", "chain", "sleep", "restore"):
+            self.composer.begin_transition(now)
+        self._afk_sleeping = kind == "sleep"
+        self._stop_stroll()
+        self.flash_text = ""
+        self.action_bubble = ""
+        self.frame_started_at = now
+        self.frame_index = 0
+        self.pack = pack
+        if kind in ("quiet", "resume", "restore"):
+            self.controller.set_quiet(True, now, key)
+            self.frame_index = self.controller.quiet_loop_range[0]
+            if kind == "quiet":
+                self._flash(FLASH_QUIET_ON, 2000, now)
+                self._save_config()
+        elif kind == "off":
+            self.controller.set_quiet(False, now)
+            self.controller.reset_idle(now)
+            self._flash(FLASH_QUIET_OFF, 2000, now)
+            self._save_config()
+        else:
+            previous = self.controller.last_random_key
+            action = self.controller.trigger(key, now)
+            if kind == "chain":
+                self.controller.last_random_key = previous
+            if self._afk_sleeping:
+                self.frame_index = action.spec["quiet"][0]
+            elif action.is_idle:
+                if kind == "manual":
+                    self._flash(FLASH_IDLE, 1600, now)
+            else:
+                if kind in ("land", "chain"):
+                    self.frame_index = action.spec.get("entry", 0)
+                    self.frame_started_at -= pack.start_ms(self.frame_index)
+                self.action_bubble = req.text or self.controller.pick_bubble_text(action)
+                self.sound.play_for_action(key)
+                if key == actions_module.WALK_KEY and self.auto_stroll and not self.click_through:
+                    self._start_stroll()
+            follow = action.spec.get("preload") or self._next_key()
+            if follow != key and not self.cache.has(follow):
+                self.cache.preload_async(follow)
+        self._release_unused_frames()
         if self._is_rendering_active():
             self._paint(now)
-            self._reschedule_timers(now)
-        return True
+        self._reschedule_timers(now)
 
     def tick(self, now: int) -> None:
         """推进动画、后台预热、随机调度与久坐提醒（测试可直接调用）。"""
@@ -579,32 +575,24 @@ class XiaoboApp:
             return
         if self._afk_sleeping:
             return
-        changed = False
+        changed = self.composer.transitioning
         if self.flash_text and now >= self.flash_until:
             self.flash_text = ""
             changed = True
 
         # 久坐伸懒腰/喝水提醒（有 drink-water 时与 stretch 自动轮换，支持动态时长文案）
-        if self.controller.is_reminder_due(now) and not self._dragging:
+        if self.controller.is_reminder_due(now) and not self._dragging and not self.requests.current:
             self.controller.schedule_next_reminder(now)
             rem_action = self.controller.pick_reminder_action(exclude_keys=self.cache.broken_keys)
             if rem_action is not None:
-                try:
-                    pack = self.cache.get(rem_action.key)
-                    action = self.controller.trigger(rem_action.key, now)
-                    rem_text = (
-                        "坐了 %d 分钟啦，喝口水吧~" % self.reminder_minutes
-                        if rem_action.key == "drink-water"
-                        else "坐了 %d 分钟啦，伸个懒腰吧~" % self.reminder_minutes
-                    )
-                    self._enter_action(action, now, pack=pack, bubble_override=rem_text)
-                    changed = True
-                except Exception as exc:  # noqa: BLE001
-                    self.log.warning("久坐提醒动作加载失败 %s：%s", rem_action.key, exc)
+                what = "喝口水" if rem_action.key in ("drink-water", "coffee") else "伸个懒腰"
+                self._request(rem_action.key, now, "reminder", f"坐了 {self.reminder_minutes} 分钟啦，{what}吧~")
+                return
 
         # 待机提前 3 秒后台静默预热下一个动作，消除自动切换时的 I/O 与解压延迟
         if (
             self.controller.is_idle
+            and not self.requests.current
             and not self.quiet_mode
             and not self._dragging
             and 0 < self.controller.next_random_at - now <= PREHEAT_LEAD_MS
@@ -627,6 +615,7 @@ class XiaoboApp:
         # 自动随机动作（结合深夜作息、活跃陪伴与任务栏散步）
         if (
             self.controller.is_idle
+            and not self.requests.current
             and now >= self.controller.next_random_at
             and not self.quiet_mode
             and not self._dragging
@@ -638,7 +627,7 @@ class XiaoboApp:
                 and self.catalog.has(actions_module.WALK_KEY)
                 and not self.cache.is_broken(actions_module.WALK_KEY)
                 and self._is_near_taskbar_bottom()
-                and self.controller._rng.random() < 0.15
+                and self.controller.should_stroll()
             ):
                 action = self.catalog.get(actions_module.WALK_KEY)
             if action is None and self.controller.planned_next_key:
@@ -653,211 +642,127 @@ class XiaoboApp:
                     night_mode_auto=self.night_mode_auto,
                 )
             if not action.is_idle:
-                try:
-                    pack = self.cache.get(action.key)
-                    action = self.controller.trigger_random(now, action=action)
-                    self._enter_action(action, now, pack=pack)
-                    changed = True
-                except Exception as exc:  # noqa: BLE001
-                    self.log.warning("随机动作加载失败 %s：%s", action.key, exc)
-                    self.controller.postpone_random(now)
-            else:
-                self.controller.postpone_random(now)
-
-        if self._is_drag_looping():
-            s, e = DRAG_LOOP_RANGE
-            e = min(e, self.pack.count - 1)
-            elapsed = now - self.frame_started_at
-            # 先正常播完起手 0..s，之后一直在悬空中段 s..e 循环，绝不在半空切回端坐
-            if elapsed < self.pack._ends[s]:
-                index = self.pack.frame_index(elapsed, loop=False)
-            else:
-                index = self.pack.frame_index(elapsed - self.pack._ends[s], loop=True, start=s, end=e)
-            if index != self.frame_index:
-                self.frame_index = index
-                changed = True
-        elif self._is_stroll_looping():
-            s, e = actions_module.WALK_LOOP_RANGE
-            s = min(s, self.pack.count - 1)
-            e = min(e, self.pack.count - 1)
-            elapsed = now - self.frame_started_at
-            if elapsed < self.pack._ends[s]:
-                index = self.pack.frame_index(elapsed, loop=False)
-            else:
-                index = self.pack.frame_index(elapsed - self.pack._ends[s], loop=True, start=s, end=e)
-            if index != self.frame_index:
-                self.frame_index = index
-                if index >= s:
-                    nx = self.x + self._stroll_dir * STROLL_SPEED_PX
-                    reached = (
-                        (self._stroll_dir > 0 and nx >= self._stroll_target_x)
-                        or (self._stroll_dir < 0 and nx <= self._stroll_target_x)
-                    )
-                    if reached:
-                        self.x = self._stroll_target_x
-                        self.window.move_to(self.x, self.y)
-                        self._stop_stroll(save=True)
-                        self._finish_action(now)
-                        self._paint(now)
-                        self._reschedule_timers(now)
-                        return
-                    self.x = nx
-                    self.window.move_to(self.x, self.y)
-                changed = True
-        elif self.controller.is_looping:
-            if self.controller.quiet_mode:
-                start, end = self.controller.quiet_loop_range
-            else:
-                start, end = 0, self.pack.count - 1
-            index = self.pack.frame_index(
-                now - self.frame_started_at, loop=True, start=start, end=end
-            )
-            if index != self.frame_index:
-                self.frame_index = index
-                changed = True
-        else:
-            index = self.pack.frame_index(now - self.frame_started_at, loop=False)
-            if index >= self.pack.count:
-                self._finish_action(now)
-                self._paint(now)
-                self._reschedule_timers(now)
+                self._request(action.key, now, "auto")
                 return
-            if index != self.frame_index:
-                self.frame_index = index
-                changed = True
+            self.controller.postpone_random(now)
+
+        timeline = self._timeline(now)
+        index = timeline.index(self.pack)
+        if self._is_stroll_looping() and timeline.loop:
+            # 位移与已播放时间绑定，慢帧不会降低移动速度。
+            distance = round(timeline.elapsed * STROLL_SPEED_PX_SEC * self.window.scale / 100000)
+            reached = distance >= abs(self._stroll_target_x-self._stroll_origin)
+            x = self._stroll_target_x if reached else self._stroll_origin + self._stroll_dir*distance
+            if x != self.x:
+                self.x = x
+                self.window.move_to(x, self.y)
+            if reached:
+                self._stop_stroll(save=True)
+                if not self.requests.current:
+                    self._request(self._next_key(), now, "walk_end" if not self.quiet_mode else "resume")
+                    return
+        if index >= self.pack.count:
+            if not self.requests.current and not self._dragging:
+                self._finish_action(now)
+                return
+            index = self.pack.count-1
+        if index != self.frame_index:
+            self.frame_index = index
+            changed = True
         if changed:
             self._paint(now)
         self._reschedule_timers(now)
 
-    # ---- 动作触发 ----
-
-    def trigger(self, key: str, now: Optional[int] = None, manual: bool = True):
-        """手动触发指定动作（24 项全部支持）。"""
+    def trigger(self, key, now=None, manual=True):
         current = self.now() if now is None else now
         if not self.visible:
             self.show(current)
-        try:
-            pack = self.cache.get(key)
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning("手动触发动作失败 %s：%s", key, exc)
-            return self.controller.current
-        action = self.controller.trigger(key, current)
-        self.flash_text = ""
-        if action.is_idle:
-            self.pack = pack
-            self.frame_index = self._loop_start_frame()
-            self.frame_started_at = current
-            self.action_bubble = ""
-            if manual:
-                self._flash(FLASH_IDLE, 1600, current)
-        else:
-            self._enter_action(action, current, pack=pack)
-        if self._is_rendering_active():
-            self._paint(current)
-            self._reschedule_timers(current)
-        return action
+        self._request(key, current, "manual" if manual else "wake")
+        return self.controller.current
 
-    def trigger_random(self, now: Optional[int] = None):
-        """立刻随机表演一个动作。"""
+    def trigger_random(self, now=None):
         current = self.now() if now is None else now
         if not self.visible:
             self.show(current)
         action = self.controller.pick_random(exclude_keys=self.cache.broken_keys)
-        if action.is_idle:
-            return self.controller.current
-        try:
-            pack = self.cache.get(action.key)
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning("随机动作加载失败 %s：%s", action.key, exc)
-            self.controller.postpone_random(current)
-            return self.controller.current
-        action = self.controller.trigger_random(current, action=action)
-        self.flash_text = ""
-        self._enter_action(action, current, pack=pack)
-        if self._is_rendering_active():
-            self._paint(current)
-            self._reschedule_timers(current)
-        return action
+        if not action.is_idle:
+            self._request(action.key, current, "random")
+        return self.controller.current
 
-    # ---- 鼠标、系统事件与托盘回调 ----
+    def on_click(self):
+        if self._is_rendering_active() and not self.click_through:
+            now = self.now()
+            action = self.controller.pick_click_action(now, exclude_keys=self.cache.broken_keys)
+            if not action.is_idle:
+                self._request(action.key, now, "click")
 
-    def on_click(self) -> None:
-        if not self.visible or self.click_through:
-            return
-        now = self.now()
-        action = self.controller.pick_click_action(now, exclude_keys=self.cache.broken_keys)
-        if action.is_idle:
-            return
-        try:
-            pack = self.cache.get(action.key)
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning("点击动作加载失败 %s：%s", action.key, exc)
-            self.controller.postpone_random(now)
-            return
-        action = self.controller.trigger_random(now, action=action)
-        self.flash_text = ""
-        self._enter_action(action, now, pack=pack)
-        if self._is_rendering_active():
-            self._paint(now)
-            self._reschedule_timers(now)
-
-    def on_hover(self) -> None:
-        if not self._is_rendering_active() or self.click_through or self._dragging:
+    def on_hover(self):
+        if not self._is_rendering_active() or self.click_through or self._dragging or self.requests.current:
             return
         now = self.now()
         action = self.controller.pick_hover_action(now, exclude_keys=self.cache.broken_keys)
-        if action is not None:
-            self._start_or_preload(action.key, now, manual=False)
+        if action:
+            self._request(action.key, now, "hover")
 
-    def on_drag_start(self) -> None:
+    def on_drag_start(self):
+        if self.click_through:
+            return
         self._dragging = True
         self._afk_sleeping = False
-        self._stop_stroll(save=False)
-        if self.catalog.has("picked-up") and not self.cache.is_broken("picked-up"):
-            now = self.now()
-            try:
-                pack = self.cache.get("picked-up")
-                action = self.controller.trigger("picked-up", now)
-                self._enter_action(action, now, pack=pack)
-                if self._is_rendering_active():
-                    self._paint(now)
-                    self._reschedule_timers(now)
-            except Exception as exc:  # noqa: BLE001
-                self.log.warning("拖拽动作加载失败：%s", exc)
+        self._stop_stroll()
+        self._request("picked-up", self.now(), "drag")
 
     def on_drag_move(self, x: int, y: int) -> None:
+        if self.click_through:
+            return
         w, h = self.window.width, self.window.height
         mon = w32.get_monitor_work_area(x + w // 2, y + h // 2)
         cx, cy = config_module.clamp_position(x, y, mon, width=w, height=h)
-        self.window.move_to(cx, cy)
         self.x, self.y = cx, cy
+        self.window.move_to(cx, cy)
 
     def on_drag_end(self, x: int, y: int) -> None:
         self._dragging = False
+        if self.click_through or not self._is_rendering_active():
+            return
         w, h = self.window.width, self.window.height
+        self.requests.current = None
         mon_x, mon_y, mon_w, mon_h = w32.get_monitor_work_area(int(x) + w // 2, int(y) + h // 2)
         snap_y = mon_y + mon_h - h
-        nx, ny = int(x), int(y)
-        if abs(ny - snap_y) <= TASKBAR_SNAP_PX:
-            ny = snap_y
-            self.window.move_to(nx, ny)
+        nx, ny = config_module.clamp_position(x, y, (mon_x, mon_y, mon_w, mon_h), w, h)
+        if abs(ny - snap_y) <= round(TASKBAR_SNAP_PX*self.dpi/96):
+            ny = max(mon_y, snap_y)
         self.x, self.y = nx, ny
+        self.window.move_to(nx, ny)
         self._save_config()
         now = self.now()
         if self.catalog.has("landed") and not self.cache.is_broken("landed"):
-            self.trigger("landed", now, manual=False)
+            self._request("landed", now, "land" if self.pack.key == "picked-up" else "manual")
             return
         if self.controller.current.key == "picked-up":
             self._finish_action(now)
-            if self._is_rendering_active():
-                self._paint(now)
         self._reschedule_timers(now)
 
-    def on_dpi_change(self, dpi: int) -> None:
+    def on_dpi_change(self, dpi: int, suggested=None) -> None:
         if dpi < 96 or dpi == self.dpi:
             return
+        old_w, old_h = self.window.width, self.window.height
+        w, h = self.window.set_scale(self.scale, dpi=dpi)
         self.dpi = int(dpi)
-        self.window.set_scale(self.scale, dpi=self.dpi)
+        if self._dragging:
+            px, py = w32.cursor_pos()
+            x = px - round((px-self.x)*w/old_w)
+            y = py - round((py-self.y)*h/old_h)
+        elif suggested:
+            left, top, right, bottom = suggested
+            x, y = (left+right-w)//2, bottom-h
+        else:
+            x, y = self.x+(old_w-w)//2, self.y+old_h-h
+        mon = w32.get_monitor_work_area(x+w//2, y+h//2)
+        self.x, self.y = config_module.clamp_position(x, y, mon, w, h)
+        self.window.move_to(self.x, self.y)
+        if self._dragging:
+            self.window.rebase_drag()
         if self._is_rendering_active():
             self._paint(self.now())
 
@@ -875,15 +780,44 @@ class XiaoboApp:
             self.window.move_to(nx, ny)
             self._save_config()
 
-    def on_taskbar_created(self) -> None:
-        if self.tray is not None:
-            self.tray.recreate()
+    def _restore_tray(self):
+        try:
+            if self.tray is None:
+                self.tray = w32.TrayIcon(self.window.hwnd, self._icon_path, self._tray_tip())
+            elif not self.tray.recreate():
+                raise OSError("托盘重建失败")
+        except OSError as exc:
+            if not self._tray_retry:
+                self.log.warning("托盘不可用，稍后重试：%s", exc)
+                self.window.set_timer(TIMER_TRAY, 5000)
+            self._tray_retry = True
+            if not self._unlock_ok and self.click_through:
+                self.toggle_click_through()
+            if not self._toggle_ok and not self.visible:
+                self.show()
+        else:
+            if self._tray_retry:
+                self.window.kill_timer(TIMER_TRAY)
+                self._tray_retry = False
+
+    def on_taskbar_created(self):
+        self._restore_tray()
 
     def on_session_lock(self, locked: bool) -> None:
         self._session_locked = bool(locked)
+        if locked:
+            self.requests.current = None
+            self._dragging = False
         now = self.now()
+        if locked and self._tray_retry:
+            self.window.kill_timer(TIMER_TRAY)
+        if not locked and self._tray_retry:
+            self.window.set_timer(TIMER_TRAY, 5000)
         if not locked and self._is_rendering_active():
-            self.frame_started_at = now
+            # 从锁屏时的帧接续，避免落地动画倒回起跳姿态。
+            self.frame_started_at = now-self.pack.start_ms(self.frame_index)
+            if self.controller.is_looping and self.quiet_mode:
+                self.frame_started_at += self.pack.start_ms(self.controller.quiet_loop_range[0])
             self._paint(now)
         self._reschedule_timers(now)
 
@@ -963,14 +897,17 @@ class XiaoboApp:
 
     def hide(self, now: Optional[int] = None) -> None:
         current = self.now() if now is None else now
-        self._afk_sleeping = False
-        self._stop_stroll(save=False)
+        if self._tray_retry and not self._toggle_ok:
+            return
+        self.requests.current = None
+        self._dragging = self._afk_sleeping = False
+        self._stop_stroll()
+        self.composer.cancel_transition()
         self.controller.reset_idle(current)
-        self.pack = self.cache.get(self.controller.current.key)
-        self.frame_index = self._loop_start_frame()
+        self.pack = self._idle
+        self.frame_index = 0
         self.frame_started_at = current
-        self.action_bubble = ""
-        self.flash_text = ""
+        self.action_bubble = self.flash_text = ""
         self.visible = False
         self._auto_hidden_fullscreen = False
         self.window.hide()
@@ -986,14 +923,20 @@ class XiaoboApp:
     def show(self, now: Optional[int] = None) -> None:
         current = self.now() if now is None else now
         self.controller.start(current)
-        self.pack = self.cache.get(self.controller.current.key)
-        self.frame_index = self._loop_start_frame()
+        restore = self.quiet_key
+        self.pack = self._idle
+        if restore:
+            self.controller.trigger("idle", current)
+        self.frame_index = 0
         self.frame_started_at = current
         self.action_bubble = ""
         self.flash_text = ""
         self.visible = True
         self._auto_hidden_fullscreen = False
-        self._paint(current)
+        if restore:
+            self._request(restore, current, "restore")
+        if not restore or self.requests.current:
+            self._paint(current)
         self.window.show(activate=False)
         self._reschedule_timers(current)
         self._update_tray_tip()
@@ -1006,6 +949,8 @@ class XiaoboApp:
             self.show(current)
 
     def _save_config(self) -> None:
+        if getattr(self, "_batch_settings", False):
+            return
         extra = {
             "quiet_key": self.quiet_key,
             "opacity": self.opacity,
@@ -1051,30 +996,14 @@ class XiaoboApp:
 
     def set_quiet_action(self, key: Optional[str], now: Optional[int] = None) -> None:
         current = self.now() if now is None else now
-        self._afk_sleeping = False
-        self._stop_stroll(save=False)
-        if key is not None:
-            if key not in actions_module.QUIET_LOOP_RANGES:
-                self.log.warning("未知安静模式动作：%s", key)
-                return
-            pack = self.cache.get(key)
-            action = self.controller.set_quiet(True, current, key)
-            self._enter_quiet_loop(action, current, pack=pack)
-            self.flash_text = ""
-            self._flash(FLASH_QUIET_ON, 2000, current)
-        else:
-            self.controller.set_quiet(False, current)
-            if self.controller.is_idle:
-                self.pack = self.cache.get(self.catalog.idle.key)
-                self.frame_index = 0
-                self.frame_started_at = current
-                self.action_bubble = ""
-            self.flash_text = ""
-            self._flash(FLASH_QUIET_OFF, 2000, current)
-        self._save_config()
-        if self._is_rendering_active():
-            self._paint(current)
-            self._reschedule_timers(current)
+        if key is not None and key not in actions_module.QUIET_LOOP_RANGES:
+            return
+        if not self.visible:
+            self.requests.current = None
+            self.controller.set_quiet(bool(key), current, key)
+            self._save_config()
+            return
+        self._request(key or "idle", current, "quiet" if key else "off")
 
     def set_opacity(self, percent: int, now: Optional[int] = None) -> None:
         if percent not in config_module.VALID_OPACITIES:
@@ -1099,6 +1028,9 @@ class XiaoboApp:
         mon = w32.get_monitor_work_area(nx + new_w // 2, ny + new_h // 2)
         self.x, self.y = config_module.clamp_position(nx, ny, mon, width=new_w, height=new_h)
         self.window.move_to(self.x, self.y)
+        if self._strolling:
+            self._stop_stroll()
+            self._finish_action(current)
         self._save_config()
         if self._is_rendering_active():
             self._paint(current)
@@ -1120,7 +1052,16 @@ class XiaoboApp:
             self._paint(current)
 
     def toggle_click_through(self, now: Optional[int] = None) -> None:
+        if not self.click_through and self._tray_retry and not self._unlock_ok:
+            return
         self.click_through = not self.click_through
+        if self.click_through:
+            if self.requests.current and self.requests.current.kind in ("hover", "drag", "click"):
+                self.requests.current = None
+            if self._strolling or self._dragging:
+                self._dragging = False
+                self._stop_stroll()
+                self._finish_action(self.now() if now is None else now)
         self.window.set_click_through(self.click_through)
         self._save_config()
         self._update_tray_tip()
@@ -1161,10 +1102,12 @@ class XiaoboApp:
     def toggle_activity_companion(self, now: Optional[int] = None) -> None:
         current = self.now() if now is None else now
         self.activity_companion = not self.activity_companion
+        if not self.activity_companion and self.requests.current and self.requests.current.kind == "sleep":
+            self.requests.current = None
         if not self.activity_companion and self._afk_sleeping:
             self._afk_sleeping = False
             self.controller.reset_idle(current)
-            self.pack = self.cache.get(self.catalog.idle.key)
+            self.pack = self.cache.peek("idle", activate=True)
             self.frame_index = 0
             self.frame_started_at = current
             if self._is_rendering_active():
@@ -1177,10 +1120,8 @@ class XiaoboApp:
         self.auto_stroll = not self.auto_stroll
         if not self.auto_stroll and self._strolling:
             self._stop_stroll(save=True)
-            self._finish_action(current)
-            if self._is_rendering_active():
-                self._paint(current)
-                self._reschedule_timers(current)
+            if not self.requests.current:
+                self._finish_action(current)
         self._save_config()
 
     def open_settings(self) -> None:
@@ -1194,12 +1135,22 @@ class XiaoboApp:
         current["always_on_top"] = self.always_on_top
         current["quiet_key"] = self.quiet_key
         current["autostart"] = autostart.is_enabled()
+        if self._settings_dlg:
+            self._settings_dlg.close()
         self._settings_dlg = settings_ui.SettingsDialog(
             self.window.hwnd, current, quiet_choices, self.apply_settings, dpi=self.dpi
         )
         self._settings_dlg.show()
 
     def apply_settings(self, values: Dict[str, Any], now: Optional[int] = None) -> None:
+        self._batch_settings = True
+        try:
+            self._apply_settings(values, now)
+        finally:
+            self._batch_settings = False
+            self._save_config()
+
+    def _apply_settings(self, values: Dict[str, Any], now: Optional[int]) -> None:
         current = self.now() if now is None else now
         if values.get("opacity") != self.opacity:
             self.set_opacity(int(values["opacity"]), current)
@@ -1229,7 +1180,11 @@ class XiaoboApp:
         if bool(values.get("click_through", False)) != self.click_through:
             self.toggle_click_through(current)
         if "autostart" in values and bool(values["autostart"]) != autostart.is_enabled():
-            autostart.set_enabled(bool(values["autostart"]), self.app_dir)
+            if not autostart.set_enabled(bool(values["autostart"]), self.app_dir):
+                self._flash(FLASH_AUTOSTART_FAIL, 2400, current)
+                if self._is_rendering_active():
+                    self._paint(current)
+                self._reschedule_timers(current)
 
     def toggle_autostart(self, now: Optional[int] = None) -> None:
         current = self.now() if now is None else now
@@ -1261,9 +1216,9 @@ class XiaoboApp:
         if index is not None:
             self.trigger(self.catalog.actions[index].key, current, manual=True)
             return
-        quiet_index = menu_model.quiet_index_from_command(cmd_id, len(actions_module.QUIET_ACTIONS))
+        quiet_index = menu_model.quiet_index_from_command(cmd_id, len(self.catalog.quiet_actions))
         if quiet_index is not None:
-            self.set_quiet_action(actions_module.QUIET_ACTIONS[quiet_index][0], current)
+            self.set_quiet_action(self.catalog.quiet_actions[quiet_index][0], current)
             return
 
         handlers = {
@@ -1307,16 +1262,23 @@ class XiaoboApp:
     def quit(self) -> None:
         self.window.destroy()
 
-    def on_destroy(self) -> None:
-        if self._settings_dlg is not None:
-            self._settings_dlg.close()
-            self._settings_dlg = None
-        self.cache.shutdown()
-        if self.tray is not None:
-            try:
-                self.tray.remove()
-            finally:
-                self.tray = None
+    def on_destroy(self):
+        if self._closed:
+            return
+        self._closed = True
+        self.requests.current = None
+        for resource, method in ((self._settings_dlg, "close"), (self.cache, "shutdown"),
+                                 (self.sound, "shutdown"), (self.tray, "remove")):
+            if resource is not None:
+                try:
+                    getattr(resource, method)()
+                except Exception:
+                    self.log.exception("资源清理失败 %s", method)
+        self._settings_dlg = self.tray = None
+        # ctypes 的回调可能晚于窗口销毁才被 GC 回收，昂贵的像素资源主动断开。
+        self.pack = self._idle = None
+        self.bubbles.clear()
+        self.composer = None
 
     def on_error(self, text: str) -> None:
         self.log.error("窗口回调异常：\n%s", text)
@@ -1354,7 +1316,13 @@ def main(app_dir: Path) -> int:
     logger.info("小波桌宠启动：%s", app_dir)
     try:
         app = XiaoboApp(app_dir, config_dir=config_dir, logger=logger)
-        app.run()
+        try:
+            app.run()
+        finally:
+            try:
+                app.window.destroy()
+            finally:
+                app.on_destroy()
     finally:
         w32.release_single_instance(mutex)
         logger.info("小波桌宠退出")

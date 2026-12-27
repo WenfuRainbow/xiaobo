@@ -78,6 +78,66 @@ class Composer:
     def __init__(self) -> None:
         self._buffer = bytearray(WINDOW_BYTES)
         self._target_pet = bytearray(PET_BYTES)
+        self._top = None
+        self._snapshot = None
+        self._transition_start = 0
+
+    def bind(self, surface):
+        if len(surface) != WINDOW_BYTES:
+            raise ValueError("DIB 尺寸错误")
+        self._buffer = surface
+        self._buffer[:TOP_BYTES] = _ZERO_TOP
+
+    @property
+    def transitioning(self):
+        return self._snapshot is not None
+
+    def begin_transition(self, now: int):
+        self._snapshot = bytes(memoryview(self._buffer)[TOP_BYTES:])
+        self._transition_start = now
+
+    def cancel_transition(self):
+        self._snapshot = None
+
+    def transition_left(self, now):
+        if self._snapshot is None:
+            return 0
+        return max(0, 126 - (now - self._transition_start))
+
+    def _tile(self, dst, pack, index, flip):
+        tile = pack.tile(index)
+        x = (WIDTH-pack.width)//2 + tile.x
+        y = PET_HEIGHT-pack.height + tile.y
+        pixels = tile.pixels
+        if flip:
+            pixels = flip_bgra_horizontal(pixels, tile.width, tile.height)
+            x = WIDTH-x-tile.width
+        row = tile.width*4
+        dst[:] = _ZERO_PET
+        src = memoryview(pixels)
+        for i in range(tile.height):
+            offset = ((i+y)*WIDTH+x)*4
+            dst[offset:offset+row] = src[i*row:(i+1)*row]
+
+    def present(self, pack, index, strip, now, flip=False, target=None):
+        """直接合成裁剪帧。气泡和猫体分别处理，只有转场时才申请混合缓冲。"""
+        if strip is not self._top:
+            self._buffer[:TOP_BYTES] = _ZERO_TOP
+            if strip:
+                self._blit_aligned(self._buffer, 0, strip, BUBBLE_WIDTH, BUBBLE_H)
+            self._top = strip
+        pet = memoryview(self._buffer)[TOP_BYTES:]
+        self._tile(pet, pack, index, flip)
+        left = self.transition_left(now)
+        if left:
+            pet[:] = blend_premul_buffers(self._snapshot, pet.tobytes(), 1 - left / 168)
+        else:
+            self.cancel_transition()
+            if target:
+                other, idx, weight, mirror = target
+                self._tile(memoryview(self._target_pet), other, idx, mirror)
+                pet[:] = blend_premul_buffers(pet.tobytes(), bytes(self._target_pet), weight)
+        return self._buffer
 
     def _blit_aligned(
         self,
@@ -142,6 +202,7 @@ class Composer:
         blend_target: Optional[tuple[Union[bytes, memoryview, bytearray], int, int, float]] = None,
         flip_horizontal: bool = False,
     ) -> bytearray:
+        self._top = bubble_strip
         buf = self._buffer
         # 1) 顶部气泡区（420×32）
         buf[:TOP_BYTES] = _ZERO_TOP

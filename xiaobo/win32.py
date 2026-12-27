@@ -239,6 +239,7 @@ _KillTimer = _proto(user32, "KillTimer", wintypes.BOOL, wintypes.HWND, ctypes.c_
 _GetCursorPos = _proto(user32, "GetCursorPos", wintypes.BOOL, ctypes.POINTER(POINT))
 _SetCapture = _proto(user32, "SetCapture", wintypes.HWND, wintypes.HWND)
 _ReleaseCapture = _proto(user32, "ReleaseCapture", wintypes.BOOL)
+_GetForegroundWindow = _proto(user32, "GetForegroundWindow", wintypes.HWND)
 _SetForegroundWindow = _proto(user32, "SetForegroundWindow", wintypes.BOOL, wintypes.HWND)
 _LoadCursorW = _proto(user32, "LoadCursorW", ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
 _LoadImageW = _proto(
@@ -721,6 +722,8 @@ def release_single_instance(handle) -> None:
 
 def _create_dib(screen_dc, width: int, height: int):
     mem_dc = _CreateCompatibleDC(screen_dc)
+    if not mem_dc:
+        raise ctypes.WinError(ctypes.get_last_error())
     bmi = BITMAPINFOHEADER()
     bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
     bmi.biWidth = width
@@ -737,6 +740,10 @@ def _create_dib(screen_dc, width: int, height: int):
         _DeleteDC(mem_dc)
         raise ctypes.WinError(err)
     old_bitmap = _SelectObject(mem_dc, bitmap)
+    if not old_bitmap or not bits.value:
+        _DeleteDC(mem_dc)
+        _DeleteObject(bitmap)
+        raise OSError("位图初始化失败")
     return mem_dc, bitmap, old_bitmap, bits
 
 
@@ -864,6 +871,7 @@ class PetWindow:
             raise ctypes.WinError(err)
 
         self._screen_dc = _GetDC(None)
+        self._surface = None
         self._mem_dc = None
         self._bitmap = None
         self._old_bitmap = None
@@ -899,16 +907,24 @@ class PetWindow:
         eff = max(50, min(300, int(round(int(percent) * max(96, int(dpi)) / 96.0))))
         if eff == self.scale:
             return (self.width, self.height)
-        self.scale = eff
-        self.width = max(1, int(round(self.src_width * eff / 100.0)))
-        self.height = max(1, int(round(self.src_height * eff / 100.0)))
+        width = max(1, round(self.src_width*eff/100))
+        height = max(1, round(self.src_height*eff/100))
+        replacement = None
+        if eff != 100:
+            replacement = _create_dib(self._screen_dc, width, height)
         self._release_scaled_gdi()
-        if eff != 100 and self._screen_dc:
-            self._scaled_dc, self._scaled_bitmap, self._scaled_old_bitmap, self._scaled_bits = _create_dib(
-                self._screen_dc, self.width, self.height
-            )
+        self.scale, self.width, self.height = eff, width, height
+        if replacement:
+            self._scaled_dc, self._scaled_bitmap, self._scaled_old_bitmap, self._scaled_bits = replacement
             _SetStretchBltMode(self._scaled_dc, HALFTONE)
-        return (self.width, self.height)
+        return self.width, self.height
+
+    def drawing_surface(self):
+        """只在窗口生命周期内有效。交给合成器直接写入源 DIB。"""
+        if self._surface is None:
+            n = self.src_width*self.src_height*4
+            self._surface = memoryview((ctypes.c_ubyte*n).from_address(self._bits.value)).cast("B")
+        return self._surface
 
     def set_click_through(self, enabled: bool) -> None:
         self.click_through = bool(enabled)
@@ -949,7 +965,9 @@ class PetWindow:
         expected = self.src_width * self.src_height * 4
         if len(buffer) != expected:
             raise ValueError("位图长度不符：%d" % len(buffer))
-        if isinstance(buffer, bytearray):
+        if buffer is self._surface:
+            pass
+        elif isinstance(buffer, bytearray):
             src_buf = (ctypes.c_char * expected).from_buffer(buffer)
             ctypes.memmove(self._bits, src_buf, expected)
         else:
@@ -958,7 +976,7 @@ class PetWindow:
         if self.scale != 100 and self._scaled_dc:
             ctypes.memset(self._scaled_bits, 0, self.width * self.height * 4)
             if _AlphaBlend is not None:
-                _AlphaBlend(
+                ok = _AlphaBlend(
                     self._scaled_dc,
                     0,
                     0,
@@ -972,7 +990,7 @@ class PetWindow:
                     BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA),
                 )
             else:
-                _StretchBlt(
+                ok = _StretchBlt(
                     self._scaled_dc,
                     0,
                     0,
@@ -985,6 +1003,8 @@ class PetWindow:
                     self.src_height,
                     SRCCOPY,
                 )
+            if not ok:
+                raise ctypes.WinError(ctypes.get_last_error())
             present_dc = self._scaled_dc
         else:
             present_dc = self._mem_dc
@@ -1011,8 +1031,16 @@ class PetWindow:
         y = int(y)
         if not self.hwnd:
             return
-        _SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+        # SetWindowPos 可同步触发跨屏 DPI 回调，先记录目标，避免覆盖回调修正的位置。
+        previous = self.x, self.y
         self.x, self.y = x, y
+        if not _SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE):
+            self.x, self.y = previous
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def rebase_drag(self):
+        if self._drag is not None:
+            self._drag.update(cursor=cursor_pos(), origin=(self.x, self.y))
 
     def set_topmost(self, topmost: bool) -> None:
         if not self.hwnd:
@@ -1044,8 +1072,9 @@ class PetWindow:
         if not self.hwnd:
             return
         ms = max(10, int(interval_ms))
-        if _SetTimer(self.hwnd, int(timer_id), ms, None):
-            self._timer_ids.add(int(timer_id))
+        if not _SetTimer(self.hwnd, int(timer_id), ms, None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self._timer_ids.add(int(timer_id))
 
     def kill_timer(self, timer_id: int) -> None:
         tid = int(timer_id)
@@ -1104,7 +1133,9 @@ class PetWindow:
         if msg == WM_DPICHANGED:
             dpi = wparam & 0xFFFF
             if self._on_dpi_change is not None and dpi >= 96:
-                self._on_dpi_change(dpi)
+                rect = ctypes.cast(lparam, ctypes.POINTER(RECT)).contents if lparam else None
+                suggested = (rect.left, rect.top, rect.right, rect.bottom) if rect else None
+                self._on_dpi_change(dpi, suggested)
             if self._on_display_change is not None:
                 self._on_display_change()
             return 0
@@ -1192,9 +1223,14 @@ class PetWindow:
             return 0
         if msg == WM_DESTROY:
             self._cleanup()
-            if self._on_destroy is not None:
-                self._on_destroy()
-            _PostQuitMessage(0)
+            try:
+                if self._on_destroy is not None:
+                    self._on_destroy()
+            finally:
+                for field in tuple(vars(self)):
+                    if field.startswith("_on_"):
+                        setattr(self, field, None)
+                _PostQuitMessage(0)
             return 0
         return _DefWindowProcW(hwnd, msg, wparam, lparam)
 
@@ -1211,6 +1247,9 @@ class PetWindow:
         self._scaled_bits = None
 
     def _release_gdi(self) -> None:
+        if self._surface is not None:
+            self._surface.release()
+            self._surface = None
         self._release_scaled_gdi()
         if self._mem_dc:
             if self._old_bitmap:
@@ -1261,7 +1300,9 @@ def run_message_loop() -> None:
     msg = MSG()
     while True:
         ret = _GetMessageW(ctypes.byref(msg), None, 0, 0)
-        if ret == 0 or ret == -1:
+        if ret == -1:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if ret == 0:
             break
         _TranslateMessage(ctypes.byref(msg))
         _DispatchMessageW(ctypes.byref(msg))
@@ -1299,9 +1340,12 @@ class WinMenu:
 
     def track(self, hwnd: int, x: int, y: int) -> Optional[int]:
         """在屏幕坐标 (x, y) 弹出菜单，返回被点中的命令 id；取消返回 None。"""
+        previous = _GetForegroundWindow()
         _SetForegroundWindow(hwnd)
         cmd = _TrackPopupMenuEx(self.handle, TPM_RIGHTBUTTON | TPM_RETURNCMD, int(x), int(y), hwnd, None)
         _PostMessageW(hwnd, WM_NULL, 0, 0)
+        if previous and previous != hwnd and _GetForegroundWindow() == hwnd:
+            _SetForegroundWindow(previous)
         return int(cmd) if cmd else None
 
     def destroy(self) -> None:
@@ -1341,6 +1385,8 @@ class TrayIcon:
         self.data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         self.data.szTip = self._tip
         ok = bool(_ShellNotifyIconW(NIM_ADD, ctypes.byref(self.data)))
+        if not ok:
+            ok = bool(_ShellNotifyIconW(NIM_MODIFY, ctypes.byref(self.data)))
         self._added = ok
         return ok
 
@@ -1362,10 +1408,9 @@ class TrayIcon:
         _ShellNotifyIconW(NIM_MODIFY, ctypes.byref(self.data))
 
     def remove(self) -> None:
-        if not self._added:
-            return
-        self._added = False
-        _ShellNotifyIconW(NIM_DELETE, ctypes.byref(self.data))
+        if self._added:
+            self._added = False
+            _ShellNotifyIconW(NIM_DELETE, ctypes.byref(self.data))
         if self.hicon:
             _DestroyIcon(self.hicon)
             self.hicon = None

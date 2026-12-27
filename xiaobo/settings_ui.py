@@ -83,6 +83,8 @@ class SettingsDialog:
         self._dpi = max(96, int(dpi))
         self.hwnd: Optional[int] = None
         self._font = None
+        self._children = []
+        self._registered = False
         self._class_name = "XiaoboSettingsDlg.%d" % id(self)
         self._hinstance = w32._GetModuleHandleW(None)
         self._wndproc = w32.WNDPROC(self._handle_msg)
@@ -97,6 +99,8 @@ class SettingsDialog:
     def close(self) -> None:
         if self.hwnd:
             w32._DestroyWindow(self.hwnd)
+        if self._registered and not self.hwnd:
+            self._registered = not w32._UnregisterClassW(self._class_name, self._hinstance)
 
     def show(self) -> None:
         if self.hwnd:
@@ -109,9 +113,11 @@ class SettingsDialog:
         wc.hCursor = w32._LoadCursorW(None, ctypes.c_void_p(w32.IDC_ARROW))
         wc.hbrBackground = _GetSysColorBrush(COLOR_BTNFACE)
         wc.lpszClassName = self._class_name
-        w32._RegisterClassExW(ctypes.byref(wc))
+        if not self._registered and not w32._RegisterClassExW(ctypes.byref(wc)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self._registered = True
 
-        wx, wy, ww, wh = w32.get_work_area()
+        wx, wy, ww, wh = w32.get_monitor_work_area(*w32.cursor_pos())
         dw, dh = self._s(372), self._s(452)
         x = wx + (ww - dw) // 2
         y = wy + (wh - dh) // 2
@@ -130,7 +136,14 @@ class SettingsDialog:
             None,
         )
         if not self.hwnd:
+            self.close()
             return
+        actual = w32.get_dpi_for_window(self.hwnd)
+        if actual != self._dpi:
+            self._dpi = actual
+            dw, dh = self._s(372), self._s(452)
+            w32._SetWindowPos(self.hwnd, None, wx+(ww-dw)//2, wy+(wh-dh)//2, dw, dh,
+                              w32.SWP_NOZORDER | w32.SWP_NOACTIVATE)
         self._font = w32._CreateFontW(-self._s(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI")
         self._build_controls()
         w32._SetForegroundWindow(self.hwnd)
@@ -150,6 +163,8 @@ class SettingsDialog:
             self._hinstance,
             None,
         )
+        if hwnd:
+            self._children.append(hwnd)
         if hwnd and self._font:
             _SendMessageW(hwnd, WM_SETFONT, self._font, ctypes.c_void_p(1))
         return hwnd
@@ -223,20 +238,34 @@ class SettingsDialog:
             cid = wparam & 0xFFFF
             if cid == ID_OK:
                 result = self._collect()
-                w32._DestroyWindow(hwnd)
+                self.close()
                 self._on_apply(result)
                 return 0
             if cid == ID_CANCEL:
-                w32._DestroyWindow(hwnd)
+                self.close()
                 return 0
+        elif msg == w32.WM_DPICHANGED and lparam and self._children:
+            values = self._collect()
+            self._current.update(values)
+            self._dpi = max(96, wparam & 0xffff)
+            rect = ctypes.cast(lparam, ctypes.POINTER(w32.RECT)).contents
+            w32._SetWindowPos(hwnd, None, rect.left, rect.top, rect.right-rect.left,
+                              rect.bottom-rect.top, w32.SWP_NOZORDER | w32.SWP_NOACTIVATE)
+            for child in self._children:
+                w32._DestroyWindow(child)
+            self._children.clear()
+            if self._font:
+                w32._DeleteObject(self._font)
+            self._font = w32._CreateFontW(-self._s(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI")
+            self._build_controls()
+            return 0
         elif msg == w32.WM_CLOSE:
-            w32._DestroyWindow(hwnd)
+            self.close()
             return 0
         elif msg == w32.WM_DESTROY:
             if self._font:
                 w32._DeleteObject(self._font)
                 self._font = None
             self.hwnd = None
-            w32._UnregisterClassW(self._class_name, self._hinstance)
             return 0
         return w32._DefWindowProcW(hwnd, msg, wparam, lparam)

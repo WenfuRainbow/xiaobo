@@ -35,7 +35,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from xiaobo import texts  # noqa: E402
-from xiaobo.actions import load_catalog  # noqa: E402
+from xiaobo.actions import BEHAVIORS, load_catalog  # noqa: E402
 
 FRAME_W = 236
 FRAME_H = 236
@@ -45,49 +45,12 @@ BUBBLE_H = 32
 FRAME_MS = 42  # 24fps
 TARGET_BASELINE_Y = 226  # 对齐脚底的参考纵坐标（236 画布内留 10px 底边距）
 
-# (key, 素材目录名, 标签, 气泡, 别名)
-# 1~24 为基础动作；25~34 为预留扩展动作（目录存在即自动烘焙进 actions.json，缺失则跳过）
-ACTIONS: Tuple[Tuple[str, str, str, str, Tuple[str, ...]], ...] = (
-    ("idle", "01-idle", "端坐", "", ("待机", "坐下", "idle")),
-    ("meow", "02-meow", "喵喵叫", "喵~", ("喵", "叫", "meow")),
-    ("paw-wave", "03-paw-wave", "招手", "你好呀！", ("挥手", "打招呼", "wave")),
-    ("stretch", "04-stretch", "伸懒腰", "伸个懒腰~", ("懒腰", "stretch")),
-    ("wash-face", "05-wash-face", "洗脸", "洗洗脸…", ("洗把脸", "wash")),
-    ("head-tilt", "06-head-tilt", "歪头", "嗯？", ("歪脑袋", "tilt")),
-    ("kneading", "07-kneading", "踩奶", "踩奶中~", ("踩踩", "knead")),
-    ("roll-over", "08-roll-over", "打滚", "打个滚儿~", ("滚", "roll")),
-    ("pounce-play", "09-pounce-play", "扑玩", "扑！", ("扑", "扑过去", "pounce")),
-    ("yawn", "10-yawn", "打哈欠", "哈啊…困了", ("哈欠", "yawn")),
-    ("sleep-wake", "11-sleep-wake", "打盹", "Zzz…", ("睡", "睡觉", "打瞌睡", "sleep")),
-    ("shake-head", "12-shake-head", "摇头", "甩甩头~", ("甩头", "shake")),
-    ("making", "13-making-something", "捣鼓东西", "捣鼓点东西…", ("做事", "捣鼓", "making")),
-    ("milestone", "14-milestone", "小成就", "完成一件！", ("成就", "完成", "milestone")),
-    ("waking", "15-waking", "醒来", "睡醒啦~", ("起床", "睡醒", "wake")),
-    ("working", "16-working", "忙一会儿", "忙一会儿…", ("工作", "忙", "work")),
-    ("connecting", "17-connecting", "在线", "在线中~", ("连接", "上线", "connect")),
-    ("waiting", "18-waiting", "等你一下", "等你一下~", ("等待", "等", "wait")),
-    ("scratch-ear", "19-scratch-ear", "抓耳朵", "抓抓耳朵~", ("抓耳", "挠耳朵", "scratch")),
-    ("sniff-camera", "20-sniff-camera", "凑近闻镜头", "凑近闻闻…", ("闻闻", "嗅", "sniff")),
-    ("reach-paw", "21-reach-paw", "伸爪够镜头", "伸爪够一下~", ("伸爪", "够", "reach")),
-    ("chase-tail", "22-chase-tail", "追尾巴", "追尾巴！", ("追尾", "尾巴", "chase")),
-    ("loaf-rest", "23-loaf-rest", "趴下休息", "趴一会儿…", ("趴下", "休息", "loaf")),
-    ("airplane-ears", "24-airplane-ears", "飞机耳", "飞机耳！", ("飞机耳", "耳朵", "airplane")),
-    # ---- 预留扩展动作（25~34）----
-    ("picked-up", "25-picked-up", "被拎起来", "别拎我呀~", ("拎起", "拖拽", "picked")),
-    ("landed", "26-landed", "稳稳落地", "稳稳落地！", ("落地", "landed")),
-    ("petted", "27-petted", "摸头呼噜", "呼噜呼噜~", ("摸头", "抚摸", "pet")),
-    ("startled", "28-startled", "吓一跳", "吓我一跳！", ("炸毛", "受惊", "startled")),
-    ("drink-water", "29-drink-water", "低头喝水", "记得喝口水~", ("喝水", "water")),
-    ("eat-snack", "30-eat-snack", "啃小鱼干", "真香！", ("小鱼干", "投喂", "snack")),
-    ("peek", "31-peek", "探头偷看", "在忙什么呢？", ("偷看", "张望", "peek")),
-    ("cool-shades", "32-cool-shades", "戴墨镜装酷", "小菜一碟~", ("墨镜", "装酷", "cool")),
-    ("slow-blink", "33-slow-blink", "慢眨眼", "", ("眨眼", "blink")),
-    ("curl-sleep", "34-curl-sleep", "蜷成一团睡", "夜深了，早点睡…", ("熟睡", "蜷睡", "curl")),
-    ("walk", "35-walk", "散步", "溜达一下~", ("走路", "散步", "walk")),
+ACTIONS = tuple(
+    (key, spec["source"], spec["label"], spec.get("bubble", ""), tuple(spec.get("aliases", ())))
+    for key, spec in BEHAVIORS.items()
 )
+NO_BASELINE_ALIGN_KEYS = {k for k, v in BEHAVIORS.items() if not v.get("align", True)}
 
-SMOOTH_LOOP_KEYS = {"idle", "working", "curl-sleep", "slow-blink"}
-NO_BASELINE_ALIGN_KEYS = {"picked-up", "sniff-camera", "reach-paw", "milestone"}
 
 FONT_CANDIDATES = (
     r"C:\Windows\Fonts\msyhbd.ttc",
@@ -411,8 +374,14 @@ def _build_pack(task: Tuple[str, str, str, str, str, bool, bool, int, int]) -> T
     ]
     if align_baseline and key not in NO_BASELINE_ALIGN_KEYS:
         pil_frames = _align_frames_baseline(pil_frames, out_w=out_w, out_h=out_h)
-    if smooth_loop and key in SMOOTH_LOOP_KEYS:
-        pil_frames = _smooth_loop_seam(pil_frames)
+    spec = BEHAVIORS[key]
+    bounds = spec.get("loop") or spec.get("quiet")
+    if bounds:
+        start, end = bounds
+        if not 0 <= start <= end < len(pil_frames):
+            raise ValueError(f"{key} 循环范围 {bounds} 超过素材长度")
+        if smooth_loop and start != end:
+            pil_frames[start:end+1] = _smooth_loop_seam(pil_frames[start:end+1])
     chunks = [premultiply_bgra(im) for im in pil_frames]
     raw = b"".join(chunks)
     count = len(chunks)
@@ -542,6 +511,12 @@ def build_icon(out_path: Path) -> None:
 def write_actions_json(out_dir: Path, counts: Dict[str, Tuple[int, int]]):
     meta = []
     num = 0
+    # 增量构建保留由外部工具添加的动作。
+    previous = out_dir / "actions.json"
+    extras = []
+    if previous.exists():
+        extras = [item for item in json.loads(previous.read_text(encoding="utf-8"))
+                  if item["key"] not in BEHAVIORS and (out_dir/item["file"]).is_file()]
     for key, _src, label, bubble, aliases in ACTIONS:
         xbf = out_dir / "frames" / ("%s.xbf" % key)
         if not xbf.exists():
@@ -560,6 +535,8 @@ def write_actions_json(out_dir: Path, counts: Dict[str, Tuple[int, int]]):
                 "duration_ms": duration_ms,
             }
         )
+    for item in extras:
+        meta.append(dict(item, num=len(meta)+1))
     (out_dir / "actions.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -645,6 +622,14 @@ def main() -> int:
     bubble_count, bubble_size = build_bubbles(catalog, out_dir / "bubbles.bin", font_path)
     print("catalog: %d 个动作，bubbles: %d 条（%.1f KB）" % (len(catalog), bubble_count, bubble_size / 1024.0))
     build_icon(out_dir / "xiaobo.ico")
+    if out_dir.resolve() != (ROOT/"assets").resolve():
+        (out_dir / "behaviors.json").write_text(
+            json.dumps(BEHAVIORS, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    from tools.audit_assets import audit
+    for key, info in audit(out_dir).items():
+        if info["edge_frames"] or info["seam_ratio"] > 3:
+            print("请检查边缘和接缝", key, info)
     print("done in %.1fs -> %s" % (time.time() - t0, out_dir))
     return 0
 

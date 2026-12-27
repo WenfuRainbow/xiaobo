@@ -41,7 +41,7 @@ def _self_check() -> int:
     try:
         from xiaobo.actions import load_catalog
         from xiaobo.bubbles import load_bubbles
-        from xiaobo.frames import load_pack
+        from xiaobo.frames import load_pack, validate_action
 
         assets = APP_DIR / "assets"
         catalog = load_catalog(assets)
@@ -51,7 +51,7 @@ def _self_check() -> int:
         for action in catalog:
             if not (assets / action.file).exists():
                 return 1
-        load_pack(assets / catalog.idle.file, catalog.idle.key)
+            validate_action(action, load_pack(assets / action.file, action.key, compact=True))
         return 0
     except Exception:
         return 1

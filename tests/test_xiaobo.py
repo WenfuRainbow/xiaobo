@@ -28,6 +28,7 @@ from xiaobo import controller as controller_module  # noqa: E402
 from xiaobo import frames as frames_module  # noqa: E402
 from xiaobo import menu as menu_module  # noqa: E402
 from xiaobo import render as render_module  # noqa: E402
+from xiaobo import sound as sound_module
 from xiaobo import texts  # noqa: E402
 from xiaobo import win32 as w32  # noqa: E402
 
@@ -38,7 +39,7 @@ ZERO_TOP = bytes(render_module.TOP_BYTES)
 ZERO_BUBBLE = bytes(render_module.BUBBLE_BYTES)
 DEFAULT_X = 1920 - render_module.WIDTH - config_module.MARGIN_RIGHT
 DEFAULT_Y = 1040 - render_module.HEIGHT - config_module.MARGIN_BOTTOM
-MIN_CLAMP_X = -render_module.WIDTH + 64
+MIN_CLAMP_X = -render_module.WIDTH // 2 + 24
 
 
 def _compose(frame, strip=None, frame_width=None, frame_height=None) -> bytes:
@@ -86,9 +87,10 @@ class AssetTests(unittest.TestCase):
             pack = frames_module.load_pack(ASSETS / action.file, action.key)
             self.assertIn(pack.width, (236, 320, 420), action.key)
             self.assertIn(pack.height, (236, 312), action.key)
-            self.assertEqual(pack.count, 96, action.key)
-            self.assertEqual(pack.durations[0], 42, action.key)
-            self.assertAlmostEqual(pack.total_ms / 1000.0, 4.032, delta=0.01)
+            frames_module.validate_action(action, pack)
+            self.assertGreater(pack.count, 0)
+            self.assertTrue(all(d > 0 for d in pack.durations))
+            self.assertEqual(pack.total_ms, sum(pack.durations))
             first = pack.frame(0)
             self.assertEqual(len(first), pack.width * pack.height * 4)
             self.assertTrue(_premultiply_ok(bytes(first[0:4096])), action.key)
@@ -404,7 +406,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_clamp(self) -> None:
         self.assertEqual(config_module.clamp_position(-9999, -9999, VIRTUAL), (MIN_CLAMP_X, 0))
-        self.assertEqual(config_module.clamp_position(9999, 9999, VIRTUAL), (1856, 1032))
+        self.assertEqual(config_module.clamp_position(9999, 9999, VIRTUAL), (1686, 804))
         self.assertEqual(config_module.clamp_position(100, 200, VIRTUAL), (100, 200))
 
     def test_load_default_and_roundtrip(self) -> None:
@@ -512,7 +514,7 @@ class MenuTests(unittest.TestCase):
         self.assertIn("隐藏小波", by_id[menu_module.CMD_TOGGLE].label)
         self.assertFalse(by_id[menu_module.CMD_TOPMOST].checked)
         self.assertTrue(by_id[menu_module.CMD_AUTOSTART].checked)
-        self.assertEqual(len([it for it in visible if 1100 <= it.id < 1100 + len(self.catalog)]), len(self.catalog))
+        self.assertEqual(len([it for it in visible if menu_module.CMD_ACTION_BASE <= it.id < menu_module.CMD_ACTION_BASE + len(self.catalog)]), len(self.catalog))
         hidden = self._flat(menu_module.build_tray_menu(self.catalog, False, True, False))
         self.assertIn("显示小波", {it.id: it for it in hidden}[menu_module.CMD_TOGGLE].label)
 
@@ -719,6 +721,12 @@ class FakeWinMenu:
         self.destroyed = True
 
 
+def immediate_load(cache, key, on_done=None):
+    """为旧的逐步状态断言模拟立即完成；真实异步、竞态和主线程另测。"""
+    cache.get(key)
+    return False
+
+
 class AppFlowTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -726,6 +734,8 @@ class AppFlowTests(unittest.TestCase):
         self.config_dir = Path(self._tmp.name)
         self.clock = [10000]
         patches = [
+            patch.object(frames_module.FrameCache, "preload_async", immediate_load),
+            patch.object(sound_module.SoundPlayer, "play_for_action", return_value=True),
             patch.object(w32, "now_ms", side_effect=lambda: self.clock[0]),
             patch.object(w32, "get_work_area", return_value=WORK),
             patch.object(w32, "get_monitor_work_area", return_value=VIRTUAL),
@@ -754,19 +764,28 @@ class AppFlowTests(unittest.TestCase):
             rng=random.Random(7),
             logger=logging.getLogger("xiaobo-test"),
         )
+        self.addCleanup(self.app.on_destroy)
         self.window = self.app.window
         self.tray = FakeTray.created[-1]
 
     def _expected(self, pack_key, frame_index, bubble_text=None, flip_horizontal=False):
         pack = self.app.cache.get(pack_key)
         strip = self.bubbles.get(bubble_text) if bubble_text else None
-        return render_module.Composer().compose(
+        expected = render_module.Composer().compose(
             pack.frame(frame_index),
             strip,
             frame_width=pack.width,
             frame_height=pack.height,
             flip_horizontal=flip_horizontal,
         )
+
+        # 校验旧画面到新动作的三帧过渡，气泡仍须立即更新。
+        off = render_module.TOP_BYTES
+        if self.app.composer._snapshot is not None:
+            weight = (1 + frame_index) / 4 if pack_key not in ("working", "sleep-wake") else 0.25
+            expected[off:] = render_module.blend_premul_buffers(
+                self.app.composer._snapshot, bytes(expected[off:]), weight)
+        return expected
 
     def test_01_startup_default_visible(self) -> None:
         self.assertEqual(len(FakeWindow.created), 1)
@@ -954,7 +973,7 @@ class AppFlowTests(unittest.TestCase):
         saved = json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
         self.assertEqual((saved["x"], saved["y"], saved["always_on_top"]), (900, 500, True))
         self.app.on_drag_move(-500, 5000)
-        self.assertEqual((self.window.x, self.window.y), (MIN_CLAMP_X, 1032))
+        self.assertEqual((self.window.x, self.window.y), (MIN_CLAMP_X, 804))
 
     def test_08_reset_topmost_about(self) -> None:
         now = self.clock[0]
@@ -1191,7 +1210,7 @@ class AppFlowTests(unittest.TestCase):
 
     def test_19_quiet_mode_sustains_chosen_action_until_disabled_and_not_persisted(self) -> None:
         now = self.clock[0]
-        qi = {k: i for i, (k, _label, _loop_range) in enumerate(actions_module.QUIET_ACTIONS)}
+        qi = {k: i for i, (k, _label, _loop_range) in enumerate(self.catalog.quiet_actions)}
         # 选择「忙一会儿」：一直循环在稳定帧段里，不回到端坐、不自动随机
         self.app.handle_command(menu_module.quiet_command_id(qi["working"]), now)
         self.assertTrue(self.app.quiet_mode)

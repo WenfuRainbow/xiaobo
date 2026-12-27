@@ -53,12 +53,12 @@ def clamp_position(
 ) -> Tuple[int, int]:
     """把窗口限制在目标区域范围内，至少留出可抓取区域。"""
     vx, vy, vw, vh = bounds
-    margin_x = min(64, max(24, width // 3))
-    margin_y = min(48, max(24, height // 4))
-    min_x = vx - width + margin_x
-    max_x = vx + vw - margin_x
+    # 限制猫体中央可抓区域，而不是可能完全透明的窗口外缘。
+    grab_half = round(width * 24 / WIDTH)
+    min_x = vx - width // 2 + grab_half
+    max_x = vx + vw - width // 2 - grab_half
     min_y = vy
-    max_y = vy + vh - margin_y
+    max_y = vy + vh - round(height * 276 / HEIGHT)
     if max_x < min_x:
         max_x = min_x
     if max_y < min_y:

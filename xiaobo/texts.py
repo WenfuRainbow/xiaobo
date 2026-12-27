@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Tuple
+from .actions import BEHAVIORS
 
 TRAY_TIP = "小波桌宠"
 TRAY_TIP_HIDDEN = "小波桌宠（已隐藏）"
@@ -29,17 +29,6 @@ BALLOON_CLICK_THROUGH_ON = "已开启鼠标穿透并锁定位置，按 Ctrl+Alt+
 MORNING_GREETING = "早安呀，新的一天加油~"
 NIGHT_GREETING = "夜深啦，早点休息哦…"
 
-ACTION_BUBBLE_VARIANTS: Dict[str, Tuple[str, ...]] = {
-    "meow": ("喵~", "喵呜~", "在叫我嘛？"),
-    "stretch": ("伸个懒腰~", "活动一下筋骨~", "舒展一下！"),
-    "drink-water": ("记得喝口水~", "补水时间到啦~"),
-    "petted": ("呼噜呼噜~", "好舒服呀~", "再摸两下嘛~"),
-    "eat-snack": ("真香！", "小鱼干最棒了~", "吧唧吧唧~"),
-    "cool-shades": ("小菜一碟~", "酷不酷？"),
-    "picked-up": ("别拎我呀~", "脚离地啦~"),
-    "landed": ("稳稳落地！", "站好啦~"),
-    "startled": ("吓我一跳！", "呀！别突然戳我~"),
-    "peek": ("在忙什么呢？", "偷偷看一眼~"),
-    "curl-sleep": ("夜深了，早点睡…", "蜷成一团睡会儿…"),
-    "walk": ("溜达一下~", "巡逻桌面中~", "散散步~"),
+ACTION_BUBBLE_VARIANTS = {
+    key: tuple(spec["variants"]) for key, spec in BEHAVIORS.items() if spec.get("variants")
 }
